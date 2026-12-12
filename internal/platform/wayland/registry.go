@@ -45,6 +45,9 @@ const (
 	InterfaceWpFractionalScaleManagerV1 = "wp_fractional_scale_manager_v1"
 	InterfaceWpViewporter               = "wp_viewporter"
 
+	// Text input protocol (text-input-unstable-v3), for input methods.
+	InterfaceZwpTextInputManagerV3 = "zwp_text_input_manager_v3"
+
 	// KDE-specific app menu protocol. Wayland clients use this to tell KWin
 	// which D-Bus service/path exposes their dbusmenu. Required for global
 	// menus on KDE Plasma Wayland (D-Bus RegisterWindow alone is insufficient).

@@ -191,6 +191,11 @@ type LibwaylandHandle struct {
 	cursorShapeDevice    uintptr // wp_cursor_shape_device_v1* for main pointer (or 0)
 	csdCursorShapeDevice uintptr // wp_cursor_shape_device_v1* for CSD pointer (or 0)
 
+	// Text input (zwp_text_input_manager_v3), see libwayland_text_input.go
+	textInputMgr     uintptr // zwp_text_input_manager_v3* proxy (or 0)
+	textInput        uintptr // zwp_text_input_v3* for the main seat (or 0)
+	textInputHandler TextInputHandler
+
 	// KDE app menu (org_kde_kwin_appmenu, required for Wayland global menus on KDE Plasma)
 	kdeAppmenuMgr uintptr // org_kde_kwin_appmenu_manager* proxy (or 0)
 	kdeAppmenu    uintptr // org_kde_kwin_appmenu* per-surface proxy (or 0)
@@ -422,6 +427,9 @@ func (h *LibwaylandHandle) Close() {
 
 	// Destroy KDE appmenu object (before input cleanup)
 	h.DestroyKDEAppmenu()
+
+	// Destroy the text input before the seat it was created for.
+	h.DestroyTextInput()
 
 	// Destroy cursor shape objects (before pointer constraints and input)
 	h.DestroyCursorShapeDevices()
