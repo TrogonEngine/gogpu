@@ -106,6 +106,10 @@ type App struct {
 	imeSurrounding    gpucontext.IMESurroundingText
 	imeSurroundingSet bool
 
+	// rawMouseMotion is the SetRawMouseMotion request, kept on App so it can
+	// be made before Run creates the native window; initPlatform replays it.
+	rawMouseMotion bool
+
 	// Input state for Ebiten-style polling (KeyJustPressed, etc.)
 	inputState *input.State
 
@@ -562,6 +566,11 @@ func (a *App) startRunLoop() {
 // events when idle, processes platform events, ticks onUpdate, and draws
 // a frame when the three-mode state detection (ADR-023) calls for one.
 func (a *App) runFrame() {
+	// Reset the public input event queue (ADR-058) once per frame, reusing the
+	// backing array. Events processed while waiting for the frame gate
+	// accumulate until onUpdate.
+	a.inputEvents = a.inputEvents[:0]
+
 	continuousRender := a.config.ContinuousRender
 	animating := a.animations.IsAnimating()
 	invalidated := a.invalidator.Consume()
@@ -569,6 +578,8 @@ func (a *App) runFrame() {
 	if !continuousRender && !animating && !invalidated {
 		// IDLE: block on OS events (0% CPU, <1ms response)
 		a.manager.WaitEvents()
+	} else if continuousRender || invalidated {
+		a.waitForFrameGate()
 	}
 
 	// Process all pending platform events.
@@ -622,6 +633,19 @@ func (a *App) runFrame() {
 	}
 
 	a.deliverLossCallbacks()
+}
+
+// waitForFrameGate blocks while a frame is due but the compositor still holds
+// the previous one (Wayland frame callback pending), so OnDraw would be
+// skipped. Without it the loop spun: it burned a core and ran onUpdate
+// thousands of times per drawn frame. Events that arrive meanwhile are
+// processed; Quit, window close and device loss end the wait.
+func (a *App) waitForFrameGate() {
+	for !a.frameCallbackReady() && a.running.Load() && a.deviceLostErr == nil &&
+		(a.platWindow == nil || !a.platWindow.ShouldClose()) {
+		a.manager.WaitEvents()
+		a.processEventsMultiThread()
+	}
 }
 
 // deliverLossCallbacks hands the renderer's pending loss to the App callbacks
@@ -691,6 +715,9 @@ func (a *App) initPlatform() (platform.PlatformWindow, error) {
 	// Store the primary platform window for per-window operations.
 	a.platWindow = platWindow
 	a.attachIMEWindow(platWindow)
+	if a.rawMouseMotion {
+		a.applyRawMouseMotion()
+	}
 
 	if a.hitTestCallback != nil {
 		a.applyHitTestCallback()
@@ -853,9 +880,6 @@ func (a *App) initRenderer(platWindow platform.PlatformWindow) error {
 // This matches the winit/Flutter/Qt pattern: platform layer delivers events,
 // handlers decide whether to invalidate, render loop never guesses.
 func (a *App) processEventsMultiThread() {
-	// Reset public input event queue (ADR-058). Reuse backing array.
-	a.inputEvents = a.inputEvents[:0]
-
 	// Collect all events first, then process.
 	// This allows us to coalesce resize events.
 	var lastResize *platform.Event
@@ -1735,7 +1759,8 @@ func (a *App) SetCursor(cursor gpucontext.CursorShape) {
 //   - CursorModeNormal (0): Default — cursor is visible and moves freely.
 //   - CursorModeLocked (1): Cursor is hidden and confined to the window.
 //     Mouse movement is reported as relative deltas (DeltaX/DeltaY on PointerEvent).
-//     Equivalent to SDL_SetRelativeMouseMode(SDL_TRUE).
+//     Equivalent to SDL_SetRelativeMouseMode(SDL_TRUE). The deltas carry the OS
+//     pointer acceleration unless SetRawMouseMotion(true) is on.
 //   - CursorModeConfined (2): Cursor is visible but confined to the window bounds.
 //     Equivalent to SDL_SetWindowMouseGrab(SDL_TRUE).
 //
@@ -1746,7 +1771,13 @@ func (a *App) SetCursor(cursor gpucontext.CursorShape) {
 //   - Windows: Full support (ClipCursor + ShowCursor + SetCursorPos).
 //   - Linux/X11: Full support (XGrabPointer + XWarpPointer + invisible cursor).
 //   - Linux/Wayland: Stub (not yet implemented, requires pointer constraints protocol).
-//   - macOS: Stub (not yet implemented, requires CGAssociateMouseAndMouseCursorPosition).
+//   - macOS: Locked mode (NSCursor hide + CGWarpMouseCursorPosition to the window
+//     center + CGAssociateMouseAndMouseCursorPosition). The deltas are NSEvent
+//     deltaX/deltaY, which carry the system's pointer acceleration unless raw
+//     motion is on. The lock is released while a file dialog is open. Confined
+//     mode warps the cursor back inside the content area when a mouse event
+//     finds it outside, as SDL does: macOS has no native confinement, so a
+//     very fast move can reach outside the window for one event.
 func (a *App) SetCursorMode(mode gpucontext.CursorMode) {
 	if a.platWindow != nil {
 		a.platWindow.SetCursorMode(int(mode))
@@ -1759,6 +1790,66 @@ func (a *App) CursorMode() gpucontext.CursorMode {
 		return gpucontext.CursorMode(a.platWindow.CursorMode())
 	}
 	return gpucontext.CursorModeNormal
+}
+
+// SetRawMouseMotion turns raw (unaccelerated) mouse motion on or off.
+//
+// While it is on and the cursor is locked (CursorModeLocked), PointerMove
+// DeltaX/DeltaY are the mouse's own motion, before the OS pointer-acceleration
+// curve, which is what FPS-style mouse look wants. Equivalent to GLFW's
+// GLFW_RAW_MOUSE_MOTION. In the other cursor modes, and with raw motion off
+// (the default), pointer events are unchanged.
+//
+// It may be called before Run and in any cursor mode. It has no effect where
+// RawMouseMotionSupported is false.
+//
+// Platform support:
+//   - Linux/Wayland: the unaccelerated deltas of zwp_relative_pointer_v1, when
+//     the compositor offers that protocol.
+//   - Linux/X11: XInput2 XI_RawMotion (XInput 2.0 or later), in device units
+//     (not divided by the HiDPI scale). The pointer is still warped back to
+//     the window center, but only the raw motion is reported.
+//   - Windows: raw input (WM_INPUT), registered for the window only while it
+//     is locked and active, in device units (not divided by the DPI scale).
+//     The cursor is still warped back to the window center, but only the raw
+//     motion is reported. Absolute devices (remote desktop, tablets, virtual
+//     machines) report positions; their deltas are the change between two
+//     positions, in pixels.
+//   - macOS: IOKit HID (IOHIDManager on every mouse), opened only while the
+//     window is locked and key, in device units (not divided by the backing
+//     scale). Devices that deliver no HID motion (trackpads, tablets, remote
+//     desktop) keep their accelerated deltas, decided per event. Reading the
+//     mouse this way needs the user's Input Monitoring permission on macOS
+//     10.15 and later: macOS asks the first time raw motion is engaged, and the
+//     app must be relaunched after it is granted. Without it the locked-mode
+//     deltas stay the accelerated ones, and RawMouseMotionSupported is false
+//     once the user has denied it.
+//   - Browser: not supported yet.
+func (a *App) SetRawMouseMotion(enabled bool) {
+	a.rawMouseMotion = enabled
+	a.applyRawMouseMotion()
+}
+
+// RawMouseMotion reports whether raw mouse motion was asked for with
+// SetRawMouseMotion. It does not say whether the platform supports it; see
+// RawMouseMotionSupported.
+func (a *App) RawMouseMotion() bool {
+	return a.rawMouseMotion
+}
+
+// RawMouseMotionSupported reports whether the window can deliver raw mouse
+// motion (see SetRawMouseMotion). It is false before Run creates the window.
+func (a *App) RawMouseMotionSupported() bool {
+	c, ok := a.platWindow.(platform.RawMouseMotionController)
+	return ok && c.RawMouseMotionSupported()
+}
+
+// applyRawMouseMotion forwards the raw mouse motion request to the primary
+// window, if it supports raw motion.
+func (a *App) applyRawMouseMotion() {
+	if c, ok := a.platWindow.(platform.RawMouseMotionController); ok {
+		c.SetRawMouseMotion(a.rawMouseMotion)
+	}
 }
 
 // DarkMode returns true if the system dark mode is active.

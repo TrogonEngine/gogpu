@@ -87,6 +87,10 @@ type waylandWindow struct {
 	// Cursor mode (0=normal, 1=locked, 2=confined)
 	cursorMode int
 
+	// rawMouseMotion selects the unaccelerated relative-pointer deltas for
+	// locked-mode PointerMove events (guarded by pointerMu).
+	rawMouseMotion bool
+
 	// Keyboard focus tracking
 	keyboardFocused bool
 
@@ -542,8 +546,14 @@ func (w *x11PlatformWindow) RequestSize(width, height int)  { w.inner().RequestS
 func (w *x11PlatformWindow) SetCursor(cursorID int)         { w.inner().SetCursor(cursorID) }
 func (w *x11PlatformWindow) SetCursorMode(mode int)         { w.inner().SetCursorMode(mode) }
 func (w *x11PlatformWindow) CursorMode() int                { return w.inner().GetCursorMode() }
+func (w *x11PlatformWindow) SetRawMouseMotion(enabled bool) { w.inner().SetRawMouseMotion(enabled) }
+func (w *x11PlatformWindow) RawMouseMotion() bool           { return w.inner().RawMouseMotion() }
 func (w *x11PlatformWindow) SyncFrame()                     {}
 func (w *x11PlatformWindow) SetModalFrameCallback(_ func()) {}
+
+func (w *x11PlatformWindow) RawMouseMotionSupported() bool {
+	return w.inner().RawMouseMotionSupported()
+}
 
 func (w *x11PlatformWindow) PrepareFrame() PrepareFrameResult {
 	pw, ph := w.inner().GetSize()
@@ -738,10 +748,10 @@ func (w *waylandPlatformWindow) SetMaxSize(width, height int) {
 	}
 }
 
-// RequestSize requests the compositor to resize the window's content area.
-// This is advisory — the compositor may reject it for maximized, fullscreen,
-// or tiled windows. On Wayland the client cannot force a window size; only
-// the compositor decides the final geometry via xdg_toplevel.configure.
+// RequestSize resizes the window's content area. A floating window sets its
+// own size on Wayland; the compositor owns the size of a maximized,
+// fullscreen or tiled window, and can still override it later with an
+// xdg_toplevel.configure.
 func (w *waylandPlatformWindow) RequestSize(width, height int) {
 	wp := w.platform.primary
 	wp.eventMu.Lock()
@@ -758,16 +768,14 @@ func (w *waylandPlatformWindow) RequestSize(width, height int) {
 		return
 	}
 
-	// Temporarily set min==max==desired to signal the compositor. Then
-	// restore 0,0 so the window remains freely resizable after the
-	// compositor applies the requested size.
+	// A floating window chooses its own size on Wayland: the next frame is
+	// drawn at the new size (wp.width/height above), and the window geometry
+	// changes with it, so the compositor learns the size. Setting only the
+	// buffer size left the geometry at the old size, and the compositor's
+	// next configure (on focus change or minimize) put the old size back
+	// (#608).
 	if libwl := w.libwayland(); libwl != nil {
-		libwl.SetMinSize(int32(width), int32(height))
-		libwl.SetMaxSize(int32(width), int32(height))
-		_ = libwl.Flush()
-		libwl.SetMinSize(0, 0)
-		libwl.SetMaxSize(0, 0)
-		_ = libwl.Flush()
+		libwl.RequestContentSize(width, height)
 	}
 }
 
@@ -818,6 +826,18 @@ func (w *waylandPlatformWindow) SetCursorMode(mode int) {
 
 func (w *waylandPlatformWindow) CursorMode() int {
 	return w.platform.CursorMode()
+}
+
+func (w *waylandPlatformWindow) SetRawMouseMotion(enabled bool) {
+	w.platform.SetRawMouseMotion(enabled)
+}
+
+func (w *waylandPlatformWindow) RawMouseMotion() bool {
+	return w.platform.RawMouseMotion()
+}
+
+func (w *waylandPlatformWindow) RawMouseMotionSupported() bool {
+	return w.platform.RawMouseMotionSupported()
 }
 
 // SyncFrame on Wayland requests the next frame callback from the compositor.
@@ -1721,40 +1741,8 @@ func (p *waylandPlatform) setupInputCallbacks() {
 		OnLockedPointerUnlocked: func() {
 			logger().Debug("wayland: pointer lock deactivated by compositor")
 		},
-		OnRelativePointerMotion: func(timeUs uint64, dx, dy, dxUnaccel, dyUnaccel float64) {
-			// Read cursor mode under pointerMu (SetCursorMode writes under p.mu).
-			w.pointerMu.RLock()
-			mode := w.cursorMode
-			buttons := w.buttons
-			w.pointerMu.RUnlock()
-
-			// Only dispatch relative motion when in locked mode.
-			// In normal/confined mode, absolute motion events are used.
-			if mode != 1 {
-				return
-			}
-
-			var pressure float32
-			if buttons != gpucontext.ButtonsNone {
-				pressure = 0.5
-			}
-
-			// In locked mode, X/Y stay at the lock position; only DeltaX/DeltaY matter.
-			w.dispatchPointerEvent(gpucontext.PointerEvent{
-				Type:        gpucontext.PointerMove,
-				PointerID:   1,
-				DeltaX:      dx,
-				DeltaY:      dy,
-				Pressure:    pressure,
-				Width:       1,
-				Height:      1,
-				PointerType: gpucontext.PointerTypeMouse,
-				IsPrimary:   true,
-				Button:      gpucontext.ButtonNone,
-				Buttons:     buttons,
-				Modifiers:   w.getModifiers(),
-				Timestamp:   w.eventTimestamp(),
-			})
+		OnRelativePointerMotion: func(_ uint64, dx, dy, dxUnaccel, dyUnaccel float64) {
+			w.dispatchRelativeMotion(dx, dy, dxUnaccel, dyUnaccel)
 		},
 
 		// toplevel and layer-surface events
@@ -1918,6 +1906,49 @@ func (w *waylandWindow) keycodeToRune(keycode uint32) rune {
 // eventTimestamp returns the event timestamp as duration since start.
 func (w *waylandWindow) eventTimestamp() time.Duration {
 	return time.Since(w.startTime)
+}
+
+// dispatchRelativeMotion turns a zwp_relative_pointer_v1 motion into a
+// locked-mode PointerMove. dx/dy carry the compositor's pointer acceleration;
+// dxUnaccel/dyUnaccel are the device motion without it, and are reported
+// instead while raw mouse motion is on. Outside locked mode the absolute
+// wl_pointer motion is used and relative motion is dropped.
+func (w *waylandWindow) dispatchRelativeMotion(dx, dy, dxUnaccel, dyUnaccel float64) {
+	// Read cursor mode under pointerMu (SetCursorMode writes under p.mu).
+	w.pointerMu.RLock()
+	mode := w.cursorMode
+	raw := w.rawMouseMotion
+	buttons := w.buttons
+	w.pointerMu.RUnlock()
+
+	if mode != 1 {
+		return
+	}
+	if raw {
+		dx, dy = dxUnaccel, dyUnaccel
+	}
+
+	var pressure float32
+	if buttons != gpucontext.ButtonsNone {
+		pressure = 0.5
+	}
+
+	// In locked mode, X/Y stay at the lock position; only DeltaX/DeltaY matter.
+	w.dispatchPointerEvent(gpucontext.PointerEvent{
+		Type:        gpucontext.PointerMove,
+		PointerID:   1,
+		DeltaX:      dx,
+		DeltaY:      dy,
+		Pressure:    pressure,
+		Width:       1,
+		Height:      1,
+		PointerType: gpucontext.PointerTypeMouse,
+		IsPrimary:   true,
+		Button:      gpucontext.ButtonNone,
+		Buttons:     buttons,
+		Modifiers:   w.getModifiers(),
+		Timestamp:   w.eventTimestamp(),
+	})
 }
 
 // dispatchPointerEvent pushes a pointer event to the event queue.
@@ -3221,6 +3252,37 @@ func (p *waylandPlatform) CursorMode() int {
 	w.pointerMu.RLock()
 	defer w.pointerMu.RUnlock()
 	return w.cursorMode
+}
+
+// RawMouseMotionSupported reports whether the compositor offers
+// zwp_relative_pointer_manager_v1, whose motion events carry the
+// unaccelerated deltas.
+func (p *waylandPlatform) RawMouseMotionSupported() bool {
+	return p.libwl != nil && p.libwl.HasRelativePointerManager()
+}
+
+// SetRawMouseMotion selects the unaccelerated relative-pointer deltas for
+// locked-mode PointerMove events. It takes effect on the next motion event;
+// no protocol request is needed, as every relative motion event carries both.
+func (p *waylandPlatform) SetRawMouseMotion(enabled bool) {
+	w := p.primary
+	if w == nil {
+		return
+	}
+	w.pointerMu.Lock()
+	w.rawMouseMotion = enabled
+	w.pointerMu.Unlock()
+}
+
+// RawMouseMotion reports whether raw mouse motion was asked for.
+func (p *waylandPlatform) RawMouseMotion() bool {
+	w := p.primary
+	if w == nil {
+		return false
+	}
+	w.pointerMu.RLock()
+	defer w.pointerMu.RUnlock()
+	return w.rawMouseMotion
 }
 
 // Frameless window support — waylandPlatform
