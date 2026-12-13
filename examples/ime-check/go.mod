@@ -10,9 +10,9 @@ require (
 
 require (
 	github.com/go-webgpu/goffi v0.6.8 // indirect
-	github.com/go-webgpu/webgpu v0.5.5 // indirect
+	github.com/go-webgpu/webgpu v0.6.0 // indirect
 	github.com/gogpu/gputypes v0.9.2 // indirect
-	github.com/gogpu/naga v0.22.7 // indirect
+	github.com/gogpu/naga v0.22.8 // indirect
 	github.com/gogpu/wgpu v0.35.6 // indirect
 	golang.org/x/image v0.45.0 // indirect
 	golang.org/x/sys v0.47.0 // indirect
@@ -20,3 +20,10 @@ require (
 )
 
 replace github.com/gogpu/gogpu => ../..
+
+// Use the TrogonEngine forks at these versions so workspace checkouts still take precedence.
+replace (
+	github.com/go-webgpu/goffi v0.6.8 => github.com/trogonengine/goffi v0.6.9-0.20261213003626-41d17de267ef
+	github.com/gogpu/naga v0.22.8 => github.com/trogonengine/naga v0.22.9-0.20261213003058-c7d3a4fd8451
+	github.com/gogpu/wgpu v0.35.6 => github.com/trogonengine/wgpu v0.0.0-20261213011159-3b112f014f35
+)

@@ -29,3 +29,5 @@ func SetLogger(l *slog.Logger) {
 	}
 	loggerPtr.Store(l)
 }
+
+func logger() *slog.Logger { return loggerPtr.Load() }

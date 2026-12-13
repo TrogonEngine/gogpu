@@ -152,6 +152,10 @@ type waylandPlatform struct {
 	primary         *waylandWindow
 	primaryWindowID WindowID
 
+	// textInput is the text-input-v3 IME (U7b), nil when the compositor
+	// has no zwp_text_input_manager_v3.
+	textInput *textInputV3
+
 	// menu manages the D-Bus AppMenu server (com.canonical.dbusmenu).
 	// Nil-safe; all methods no-op when DBUS_SESSION_BUS_ADDRESS is absent.
 	menu *linuxMenuState
@@ -1269,6 +1273,17 @@ func (p *waylandPlatform) initSingleConnection(config Config) error { //nolint:g
 	if seatGlobal != nil {
 		if err := libwl.SetupInput(seatGlobal.Name, seatGlobal.Version); err != nil {
 			logger().Warn("input setup failed", "err", err)
+		}
+	}
+
+	// Bind zwp_text_input_manager_v3 (optional, for input methods)
+	if g := registry.GetGlobalByInterface(wayland.InterfaceZwpTextInputManagerV3); g != nil && libwl.Surface() != 0 {
+		ti := newTextInputV3(libwl, libwl.Surface(), p.primary.queueEvent, p.WakeUp)
+		if err := libwl.SetupTextInput(g.Name, g.Version, ti); err != nil {
+			logger().Warn("text input setup failed (input methods unavailable)", "err", err)
+		} else {
+			p.textInput = ti
+			logger().Debug("text input protocol bound (zwp_text_input_manager_v3)")
 		}
 	}
 
@@ -2827,6 +2842,11 @@ func (p *waylandPlatform) PollEvents() Event {
 		return e
 	}
 
+	// Send IME state that IMEController calls changed since the last poll.
+	if p.textInput != nil {
+		p.textInput.syncIfDirty()
+	}
+
 	// Dispatch all pending events on the C display (single connection).
 	// Callbacks will queue events via queueEvent().
 	if p.libwl != nil {
@@ -2855,6 +2875,11 @@ func (p *waylandPlatform) PollEvents() Event {
 		// (redraw request) — we now do the same.
 		if wayland.FrameCallbackEnabled() {
 			p.libwl.ConsumeFrameCallbackReady()
+		}
+
+		// Enable text input for a focus that arrived in this dispatch.
+		if p.textInput != nil {
+			p.textInput.syncIfDirty()
 		}
 	}
 
