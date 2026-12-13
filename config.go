@@ -112,6 +112,10 @@ type Config struct {
 	// PowerPreferenceNone (default) lets the driver decide.
 	PowerPreference gputypes.PowerPreference
 
+	// OptionalFeatures requests only the features supported by the selected
+	// adapter. Zero keeps the default device request.
+	OptionalFeatures gputypes.Features
+
 	// RenderMode controls 2D rendering path selection (ADR-020).
 	// RenderModeAuto (default): CPU rasterizer on software adapter, GPU on real hardware.
 	// Can be overridden via GOGPU_RENDER_MODE=auto|cpu|gpu environment variable.
@@ -401,6 +405,14 @@ const (
 //     if wgpu selects DX12, per-pixel alpha may not composite (see docs).
 func (c Config) WithTransparent(transparent bool) Config {
 	c.Transparent = transparent
+	return c
+}
+
+// WithOptionalFeatures returns a copy with the requested GPU feature set.
+// Unsupported features are ignored. Check the device's enabled features
+// before using an optional rendering path.
+func (c Config) WithOptionalFeatures(features gputypes.Features) Config {
+	c.OptionalFeatures = features
 	return c
 }
 

@@ -319,8 +319,9 @@ type Renderer struct {
 	deferredDestroys   []func()
 	deferredDestroysMu sync.Mutex
 
-	// PowerPreference for adapter selection
-	powerPreference gputypes.PowerPreference
+	// Adapter selection and optional logical device features.
+	powerPreference  gputypes.PowerPreference
+	optionalFeatures gputypes.Features
 
 	// Primary RenderTarget — backward compatibility for single-window API.
 	// TODO(lifecycle-phase3): remove once all callers use per-window surfaces.
@@ -345,19 +346,20 @@ type Renderer struct {
 }
 
 // newRenderer creates and initializes a new renderer.
-func newRenderer(platWin platform.PlatformWindow, graphicsAPI types.GraphicsAPI, vsync bool, powerPref gputypes.PowerPreference, transparent bool) (*Renderer, error) {
+func newRenderer(platWin platform.PlatformWindow, cfg *Config) (*Renderer, error) {
 	r := &Renderer{
-		powerPreference: powerPref,
+		powerPreference:  cfg.PowerPreference,
+		optionalFeatures: cfg.OptionalFeatures,
 	}
 	r.primary = &RenderTarget{
 		renderer:    r,
 		platWindow:  platWin,
-		vsync:       vsync,
-		transparent: transparent,
+		vsync:       cfg.VSync,
+		transparent: cfg.Transparent,
 	}
 
 	// Phase 1: Create GPU instance with backend mask (may include multiple backends).
-	if err := r.initInstance(graphicsAPI); err != nil {
+	if err := r.initInstance(cfg.GraphicsAPI); err != nil {
 		return nil, err
 	}
 
@@ -458,6 +460,16 @@ func (r *Renderer) initInstance(graphicsAPI types.GraphicsAPI) error {
 	return nil
 }
 
+// Keep the default request when no optional features apply. In particular,
+// browser backends distinguish an omitted descriptor from an explicit one.
+func (r *Renderer) deviceDescriptor(supported gputypes.Features) *wgpu.DeviceDescriptor {
+	features := r.optionalFeatures & supported
+	if features == 0 {
+		return nil
+	}
+	return &wgpu.DeviceDescriptor{RequiredFeatures: features}
+}
+
 // initAdapterDevice requests the adapter and creates the logical device.
 // surfaceHint is non-nil only for GLES: it feeds EnumerateAdapters so the
 // backend can return a real adapter backed by a live EGL context.
@@ -476,7 +488,7 @@ func (r *Renderer) initAdapterDevice(surfaceHint *wgpu.Surface) error {
 	r.backendName = "Pure Go (" + info.Backend.String() + ")"
 	r.pixelPresent = info.DeviceType == gputypes.DeviceTypeCPU
 
-	r.device, err = r.adapter.RequestDevice(nil)
+	r.device, err = r.adapter.RequestDevice(r.deviceDescriptor(r.adapter.Features()))
 	if err != nil {
 		return fmt.Errorf("%w: request device: %w", ErrNoGPU, err)
 	}

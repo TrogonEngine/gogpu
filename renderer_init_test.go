@@ -296,3 +296,38 @@ func TestInitAdapterDevice_StructFieldSet(t *testing.T) {
 	}
 	// If this compiles, the field is wired correctly.
 }
+
+func TestOptionalDeviceFeatures(t *testing.T) {
+	const bc = gputypes.Features(gputypes.FeatureTextureCompressionBC)
+	const multi = gputypes.Features(gputypes.FeatureMultiDrawIndirect)
+	const other = gputypes.Features(gputypes.FeatureTimestampQuery)
+	base := DefaultConfig()
+	cfg := base.WithOptionalFeatures(bc | multi)
+	if base.OptionalFeatures != 0 || cfg.OptionalFeatures != bc|multi {
+		t.Fatal("optional features must be opt-in on the returned config")
+	}
+	for _, tc := range []struct {
+		name                     string
+		request, supported, want gputypes.Features
+	}{
+		{"default", base.OptionalFeatures, bc | multi, 0},
+		{"none", cfg.OptionalFeatures, 0, 0},
+		{"unrelated", cfg.OptionalFeatures, other, 0},
+		{"partial", cfg.OptionalFeatures, bc | other, bc},
+		{"all", cfg.OptionalFeatures, bc | multi | other, bc | multi},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := Renderer{optionalFeatures: tc.request}
+			desc := r.deviceDescriptor(tc.supported)
+			if tc.want == 0 {
+				if desc != nil {
+					t.Fatalf("expected default request, got %+v", desc)
+				}
+				return
+			}
+			if desc == nil || desc.RequiredFeatures != tc.want || desc.RequiredLimits != (gputypes.Limits{}) {
+				t.Fatalf("request = %+v, want features %#x with default limits", desc, tc.want)
+			}
+		})
+	}
+}
