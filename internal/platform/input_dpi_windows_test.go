@@ -294,8 +294,8 @@ func TestGetDpiScaledSizeKeepsTheOuterSizeAtTheSameDpi(t *testing.T) {
 			w := created.(*win32Window)
 			var bounds rect
 			user32.NewProc("GetWindowRect").Call(uintptr(w.hwnd), uintptr(unsafe.Pointer(&bounds)))
-			var size win32Size
-			wndProc(w.hwnd, wmGetDpiScaledSize, uintptr(dpiForWindow(uintptr(w.hwnd))), uintptr(unsafe.Pointer(&size)))
+			size := outsideGoHeap[win32Size](t)
+			wndProc(w.hwnd, wmGetDpiScaledSize, uintptr(dpiForWindow(uintptr(w.hwnd))), uintptr(unsafe.Pointer(size)))
 			if size.cx != bounds.right-bounds.left || size.cy != bounds.bottom-bounds.top {
 				t.Errorf("WM_GETDPISCALEDSIZE = %dx%d, want the current %dx%d",
 					size.cx, size.cy, bounds.right-bounds.left, bounds.bottom-bounds.top)
@@ -351,9 +351,10 @@ func TestDpiChangedQueuesScaleBeforeResize(t *testing.T) {
 	}
 	var bounds rect
 	user32.NewProc("GetWindowRect").Call(uintptr(w.hwnd), uintptr(unsafe.Pointer(&bounds)))
-	suggested := rect{left: bounds.left, top: bounds.top, right: bounds.right + 40, bottom: bounds.bottom + 30}
+	suggested := outsideGoHeap[rect](t)
+	*suggested = rect{left: bounds.left, top: bounds.top, right: bounds.right + 40, bottom: bounds.bottom + 30}
 	dpi := uintptr(dpiForWindow(uintptr(w.hwnd)))
-	wndProc(w.hwnd, wmDpiChanged, dpi|dpi<<16, uintptr(unsafe.Pointer(&suggested)))
+	wndProc(w.hwnd, wmDpiChanged, dpi|dpi<<16, uintptr(unsafe.Pointer(suggested)))
 
 	var types []EventType
 	for p.events.Len() > 0 {

@@ -27,7 +27,6 @@ const (
 	pdPageNums                   = 0x00000002
 	pdReturnDC                   = 0x00000100
 	pdUseDevModeCopiesAndCollate = 0x00040000
-	// PRINTDLGEX result actions.
 	// PRINTDLGEX result actions (PD_RESULT_CANCEL, PD_RESULT_PRINT).
 	// PD_RESULT_APPLY (2) is reported as unexpected: the dialog was closed
 	// with Apply, which does not print.
@@ -106,7 +105,7 @@ type windowsPrintSyscalls struct {
 	startPage    func(uintptr) int32
 	endPage      func(uintptr) int32
 	endDoc       func(uintptr) int32
-	escape       func(uintptr, int32, uint32, uintptr, uintptr) int32
+	escape       func(hdc uintptr, escape int32, inputCount uint32, input unsafe.Pointer, output uintptr) int32
 	abortDoc     func(uintptr) int32
 	cancelDialog func(uintptr)
 }
@@ -154,8 +153,8 @@ var windowsPrintCalls = windowsPrintSyscalls{
 		r, _, _ := procEndDocPrint.Call(hdc)
 		return int32(r)
 	},
-	escape: func(hdc uintptr, escape int32, inputCount uint32, input, output uintptr) int32 {
-		r, _, _ := procEscapePrint.Call(hdc, uintptr(escape), uintptr(inputCount), input, output)
+	escape: func(hdc uintptr, escape int32, inputCount uint32, input unsafe.Pointer, output uintptr) int32 {
+		r, _, _ := procEscapePrint.Call(hdc, uintptr(escape), uintptr(inputCount), uintptr(input), output)
 		return int32(r)
 	},
 	abortDoc: func(hdc uintptr) int32 {
@@ -489,11 +488,11 @@ func spoolWindowsDocument(ctx context.Context, request PrintRequest, hdc uintptr
 			break
 		}
 		buf = passthroughBuffer(buf, chunk)
-		// calls.escape is a func value, so the uintptr argument does not keep the
-		// buffer alive or in place (P1-FFI-001): pin it for the call.
+		// The buffer is handed on to the printer driver as a uintptr: pin it
+		// for the call (P1-FFI-001).
 		var pinner runtime.Pinner
 		pinner.Pin(&buf[0])
-		ok := calls.escape(hdc, passthroughEscape, uint32(len(buf)), uintptr(unsafe.Pointer(&buf[0])), 0) > 0
+		ok := calls.escape(hdc, passthroughEscape, uint32(len(buf)), unsafe.Pointer(&buf[0]), 0) > 0
 		pinner.Unpin()
 		if !ok {
 			calls.abortDoc(hdc)

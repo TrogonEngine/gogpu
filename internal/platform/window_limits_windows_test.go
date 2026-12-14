@@ -35,8 +35,8 @@ func TestGetMinMaxInfoConvertsLogicalClientLimits(t *testing.T) {
 	}
 	w := created.(*win32Window)
 
-	var mmi minMaxInfo
-	wndProc(w.hwnd, wmGetMinMaxInfo, 0, uintptr(unsafe.Pointer(&mmi)))
+	mmi := outsideGoHeap[minMaxInfo](t)
+	wndProc(w.hwnd, wmGetMinMaxInfo, 0, uintptr(unsafe.Pointer(mmi)))
 
 	minW, minH := w.outerSizeForClient(400, 300)
 	maxW, maxH := w.outerSizeForClient(1000, 800)
