@@ -572,3 +572,20 @@ func TestWrapAngle(t *testing.T) {
 		}
 	}
 }
+
+// Several moves in one frame add up: the 2D zoom compares with the position
+// at the last EndFrame, not with the previous move.
+func TestGestureZoomDelta2DWithSeveralMovesPerFrame(t *testing.T) {
+	g := NewGestureRecognizer()
+	g.HandlePointer(gpucontext.PointerEvent{Type: gpucontext.PointerDown, PointerID: 1, X: 0, Y: 0})
+	g.HandlePointer(gpucontext.PointerEvent{Type: gpucontext.PointerDown, PointerID: 2, X: 100, Y: 100})
+	g.EndFrame()
+
+	for _, x := range []float64{150, 200} {
+		g.HandlePointer(gpucontext.PointerEvent{Type: gpucontext.PointerMove, PointerID: 2, X: x, Y: 100})
+	}
+	ev := g.EndFrame()
+	if math.Abs(ev.ZoomDelta2D.X-2) > 1e-9 || math.Abs(ev.ZoomDelta2D.Y-1) > 1e-9 {
+		t.Fatalf("ZoomDelta2D = %+v, want {2 1}", ev.ZoomDelta2D)
+	}
+}
