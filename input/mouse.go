@@ -22,12 +22,13 @@ const (
 // while the game loop polls, and neither ever waits for the other. Each
 // (x, y) pair is stored as one 64-bit word, so it is always read whole.
 type MouseState struct {
-	pos         atomic.Uint64 // current position
-	prevPos     atomic.Uint64 // position at the last UpdateFrame
-	scroll      atomic.Uint64 // scroll accumulated since the last UpdateFrame
-	frameScroll atomic.Uint64 // scroll of the current frame
-	current     atomic.Uint32 // pressed buttons, one bit per MouseButton
-	previous    atomic.Uint32 // pressed buttons at the last UpdateFrame
+	pos      atomic.Uint64 // current position
+	prevPos  atomic.Uint64 // position at the last UpdateFrame
+	scroll   atomic.Uint64 // scroll accumulated since the last UpdateFrame
+	current  atomic.Uint32 // pressed buttons, one bit per MouseButton
+	previous atomic.Uint32 // pressed buttons at the last UpdateFrame
+	pressed  atomic.Uint32 // buttons that went down since the last UpdateFrame
+	released atomic.Uint32 // buttons that went up since the last UpdateFrame
 }
 
 func newMouseState() MouseState {
@@ -54,10 +55,15 @@ func (m *MouseState) SetButton(button MouseButton, pressed bool) {
 	if button >= MouseButtonCount {
 		return
 	}
+	bit := uint32(1) << button
 	if pressed {
-		m.current.Or(1 << button)
+		if m.current.Or(bit)&bit == 0 {
+			m.pressed.Or(bit)
+		}
 	} else {
-		m.current.And(^uint32(1 << button))
+		if m.current.And(^bit)&bit != 0 {
+			m.released.Or(bit)
+		}
 	}
 }
 
@@ -101,10 +107,13 @@ func (m *MouseState) Delta() (dx, dy float32) {
 	return x - px, y - py
 }
 
-// Scroll returns scroll wheel delta.
+// Scroll returns the scroll wheel delta accumulated since the last
+// UpdateFrame. Like Delta and JustPressed, it covers the events delivered
+// before the frame's update callback, so scroll is seen in the frame it
+// arrives in.
 // Thread-safe.
 func (m *MouseState) Scroll() (x, y float32) {
-	return unpackXY(m.frameScroll.Load())
+	return unpackXY(m.scroll.Load())
 }
 
 // Pressed returns true if button is currently pressed.
@@ -116,24 +125,24 @@ func (m *MouseState) Pressed(button MouseButton) bool {
 	return m.current.Load()&(1<<button) != 0
 }
 
-// JustPressed returns true if button was just pressed this frame.
+// JustPressed returns true if button went down this frame, even if it was
+// released again before the frame read it (a fast click).
 // Thread-safe.
 func (m *MouseState) JustPressed(button MouseButton) bool {
 	if button >= MouseButtonCount {
 		return false
 	}
-	bit := uint32(1) << button
-	return m.current.Load()&bit != 0 && m.previous.Load()&bit == 0
+	return m.pressed.Load()&(1<<button) != 0
 }
 
-// JustReleased returns true if button was just released this frame.
+// JustReleased returns true if button went up this frame, even if it was
+// pressed again before the frame read it.
 // Thread-safe.
 func (m *MouseState) JustReleased(button MouseButton) bool {
 	if button >= MouseButtonCount {
 		return false
 	}
-	bit := uint32(1) << button
-	return m.current.Load()&bit == 0 && m.previous.Load()&bit != 0
+	return m.released.Load()&(1<<button) != 0
 }
 
 // Reset clears the pressed buttons and their frame history. The pointer
@@ -144,13 +153,18 @@ func (m *MouseState) JustReleased(button MouseButton) bool {
 func (m *MouseState) Reset() {
 	m.current.Store(0)
 	m.previous.Store(0)
+	m.pressed.Store(0)
+	m.released.Store(0)
 }
 
 // UpdateFrame advances the mouse state to the next frame.
-// Call this once per frame before processing new events.
-// Thread-safe. Scroll that arrives while it runs counts toward the next frame.
+// Call this once per frame, after the frame has read its input and before
+// processing new events.
+// Thread-safe.
 func (m *MouseState) UpdateFrame() {
 	m.previous.Store(m.current.Load())
+	m.pressed.Store(0)
+	m.released.Store(0)
 	m.prevPos.Store(m.pos.Load())
-	m.frameScroll.Store(m.scroll.Swap(0))
+	m.scroll.Store(0)
 }

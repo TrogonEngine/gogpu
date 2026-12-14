@@ -234,6 +234,11 @@ type RenderTarget struct {
 	// Released at next frame boundary (prepareLazyAcquire) after GPU completion.
 	pendingBlitBindGroup *wgpu.BindGroup
 
+	// offscreen marks RenderToImage's synthetic target. It draws straight
+	// into the image texture: a composition texture would never be blitted
+	// back, leaving the image empty when debug overlays are enabled.
+	offscreen bool
+
 	// compositeState holds per-surface persistent bind group state for the MSAA
 	// overlay alpha-composite path (compositor.CompositeState).
 	compositeState compositor.CompositeState
@@ -346,8 +351,17 @@ type Renderer struct {
 }
 
 // newRenderer creates and initializes a new renderer.
-func newRenderer(platWin platform.PlatformWindow, cfg *Config) (*Renderer, error) {
-	r := &Renderer{
+//
+// On failure it still returns the renderer, with everything but the instance
+// released: the caller releases the instance (ReleaseInstance) after closing
+// the platform display, as at shutdown.
+func newRenderer(platWin platform.PlatformWindow, cfg *Config) (r *Renderer, err error) {
+	defer func() {
+		if err != nil {
+			r.Destroy()
+		}
+	}()
+	r = &Renderer{
 		powerPreference:  cfg.PowerPreference,
 		optionalFeatures: cfg.OptionalFeatures,
 	}
@@ -360,7 +374,7 @@ func newRenderer(platWin platform.PlatformWindow, cfg *Config) (*Renderer, error
 
 	// Phase 1: Create GPU instance with backend mask (may include multiple backends).
 	if err := r.initInstance(cfg.GraphicsAPI); err != nil {
-		return nil, err
+		return r, err
 	}
 
 	// Phase 2: Create the surface before adapter enumeration.
@@ -368,17 +382,17 @@ func newRenderer(platWin platform.PlatformWindow, cfg *Config) (*Renderer, error
 	// the surface early is harmless for other backends and enables multi-backend
 	// Auto mode where GLES participates in adapter selection alongside Vulkan/DX12.
 	if err := r.createSurface(r.primary); err != nil {
-		return nil, err
+		return r, err
 	}
 
 	// Phase 3: Request adapter (with surface hint for GLES deferred enumeration) and device.
 	if err := r.initAdapterDevice(r.primary.surface); err != nil {
-		return nil, err
+		return r, err
 	}
 
 	// Phase 4: Configure surface dimensions.
 	if err := r.configureSurface(r.primary); err != nil {
-		return nil, err
+		return r, err
 	}
 
 	return r, nil
@@ -637,6 +651,9 @@ func (r *Renderer) activeSurface() *RenderTarget {
 // This also handles deferred surface configuration when the window
 // first becomes visible with valid dimensions (especially important on macOS).
 func (r *Renderer) Resize(width, height int) {
+	if r.primary == nil {
+		return
+	}
 	r.ResizeSurface(r.primary, width, height)
 }
 
@@ -705,6 +722,9 @@ func (ws *RenderTarget) resize(width, height int, device *wgpu.Device, adapter *
 func (r *Renderer) BeginFrame() bool {
 	r.DrainDeferredDestroys()
 	r.beginFrameStats()
+	if r.primary == nil {
+		return false
+	}
 	return r.beginFrameForSurface(r.primary)
 }
 
@@ -826,6 +846,40 @@ func (ws *RenderTarget) reconfigureFailed(err error) {
 	ws.noteSurfaceLost(err)
 }
 
+// recoverLostSurface replaces a lost surface with a new one from the same
+// window and configures it. A failure is another loss episode. Render-thread
+// only.
+func (ws *RenderTarget) recoverLostSurface() bool {
+	if ws.platWindow == nil || ws.renderer == nil {
+		return false
+	}
+	if ws.surface != nil {
+		ws.surface.Release()
+		ws.surface = nil
+	}
+	err := recreateSurfaceFn(ws)
+	if err == nil {
+		if ws.state == SurfaceConfigured {
+			return true
+		}
+		// Zero size (minimized): configured by the first frame after restore.
+		return false
+	}
+	ws.state = SurfaceLost
+	ws.noteSurfaceLost(err)
+	return false
+}
+
+// recreateSurfaceFn builds and configures a new surface for ws. A variable so
+// tests can stand in for the GPU.
+var recreateSurfaceFn = func(ws *RenderTarget) error {
+	r := ws.renderer
+	if err := r.createSurface(ws); err != nil {
+		return err
+	}
+	return r.configureSurface(ws)
+}
+
 // noteSurfaceLost records a surface-loss episode for the app-facing handoff and
 // escalates to a terminal device loss after maxSurfaceRecoverAttempts
 // consecutive failed recoveries. Render-thread only.
@@ -841,7 +895,7 @@ func (ws *RenderTarget) noteSurfaceLost(cause error) {
 // EndFrame presents the rendered frame on the primary surface.
 // Backward compatibility wrapper — multi-window code uses endFrameForSurface.
 func (r *Renderer) EndFrame() {
-	if !r.primary.frameStarted {
+	if r.primary == nil || !r.primary.frameStarted {
 		r.endFrameStats(true)
 		r.pollSubmissions()
 		return
@@ -1081,12 +1135,28 @@ func (ws *RenderTarget) prepareLazyAcquire() {
 // ensureFrameStarted calls beginFrame on first draw call (lazy acquire pattern).
 // Returns true if frame is ready for rendering.
 func (ws *RenderTarget) ensureFrameStarted() bool {
+	// No target: the primary window was closed and no window is drawing.
+	if ws == nil {
+		return false
+	}
 	if ws.frameStarted {
 		return ws.currentView != nil
 	}
 	if ws.beginFrame(ws.platWindow, ws.renderer.device, ws.renderer.adapter) {
 		ws.frameStarted = true
 		return true
+	}
+	// A lost surface cannot be reconfigured: build a new one. Each failed
+	// attempt counts toward the escalation to device loss, so a surface that
+	// never comes back ends the loop instead of spinning on it.
+	if ws.state == SurfaceLost {
+		if ws.recoverLostSurface() &&
+			ws.beginFrame(ws.platWindow, ws.renderer.device, ws.renderer.adapter) {
+			ws.frameStarted = true
+			return true
+		}
+		ws.acquireFailed = true
+		return false
 	}
 	// Surface may not be configured yet (0×0 at init). Retry once after resize.
 	if !ws.CanRender() && ws.platWindow != nil {
@@ -1480,7 +1550,7 @@ func (ws *RenderTarget) ensureCompositionTexture() {
 	if ws.renderer == nil || ws.renderer.device == nil {
 		return
 	}
-	if ws.currentView == nil {
+	if ws.currentView == nil || ws.offscreen {
 		return
 	}
 	// Only create when debug overlays are registered or env vars indicate
@@ -1692,6 +1762,8 @@ func (r *Renderer) submitTracked(commands *wgpu.CommandBuffer) {
 			r.recordDeviceLost(err)
 		}
 		slog.Error("submit failed", "err", err)
+		// Never tracked, so nothing else frees it.
+		commands.Release()
 		return
 	}
 	// Where the backend exposes a health check (DX12's DEVICE_REMOVED
@@ -1707,13 +1779,21 @@ func (r *Renderer) submitTracked(commands *wgpu.CommandBuffer) {
 // During multi-window rendering, returns the size of the active window surface.
 func (r *Renderer) Size() (width, height int) {
 	ws := r.activeSurface()
+	if ws == nil {
+		return 0, 0
+	}
 	return int(ws.width), int(ws.height)
 }
 
 // Format returns the surface texture format.
 // During multi-window rendering, returns the format of the active window surface.
 func (r *Renderer) Format() gputypes.TextureFormat {
-	return r.activeSurface().format
+	if ws := r.activeSurface(); ws != nil {
+		return ws.format
+	}
+	// After the primary window closes, the renderer's own format still
+	// matches every surface and pipeline it created.
+	return r.surfaceFormat
 }
 
 // Backend returns the name of the active backend.
@@ -1829,6 +1909,11 @@ func (r *Renderer) DrawTriangle(clearR, clearG, clearB, clearA float64) error {
 
 	// Submit with fence tracking (command buffer released when GPU done)
 	r.submitTracked(commands)
+
+	// The triangle pass cleared the target itself, so an earlier Clear is
+	// superseded: applying it at EndFrame would paint over the triangle.
+	ws.hasPendingClear = false
+	ws.frameCleared = true
 
 	return nil
 }
@@ -2149,6 +2234,7 @@ func (r *Renderer) RenderToImage(width, height int, draw func(*Context)) (*image
 		format:       texFmt,
 		currentView:  view,
 		frameStarted: true,
+		offscreen:    true,
 	}
 	defer synthetic.releaseTexQuadUniformChunks()
 	// Draw calls resolve their target through activeSurface, which prefers
@@ -2411,6 +2497,16 @@ func (ws *RenderTarget) destroy() {
 	ws.discardFrameEncoder()
 	ws.releaseTexQuadUniformChunks()
 	ws.releaseCompositionTexture()
+	if ws.pendingBlitBindGroup != nil {
+		ws.pendingBlitBindGroup.Release()
+		ws.pendingBlitBindGroup = nil
+	}
+	ws.compositeState.Release()
+	if ws.compositeState.BindGroup != nil {
+		ws.compositeState.BindGroup.Release()
+		ws.compositeState.BindGroup = nil
+		ws.compositeState.BoundView = nil
+	}
 	if ws.currentView != nil {
 		ws.currentView.Release()
 		ws.currentView = nil

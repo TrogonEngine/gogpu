@@ -144,12 +144,7 @@ func (t *Texture) Destroy() {
 	}
 
 	// Evict from bind group cache before destroying the view.
-	if t.view != nil && t.renderer.texBindGroupCache != nil {
-		if bg, ok := t.renderer.texBindGroupCache[t.view]; ok {
-			bg.Release()
-			delete(t.renderer.texBindGroupCache, t.view)
-		}
-	}
+	t.renderer.evictTexBindGroup(t.view)
 
 	if t.sampler != nil {
 		t.sampler.Release()
@@ -248,12 +243,15 @@ func (r *Renderer) NewTextureFromImageWithOptions(img image.Image, opts TextureO
 	width := bounds.Dx()
 	height := bounds.Dy()
 
+	// An *image.RGBA is uploaded as is only when its pixels are tightly
+	// packed. A sub-image (SubImage) shares its parent's stride and buffer,
+	// so its rows must be copied out first.
 	var rgba *image.RGBA
-	if r, ok := img.(*image.RGBA); ok {
-		rgba = r
+	if src, ok := img.(*image.RGBA); ok && src.Stride == width*4 && len(src.Pix) == width*height*4 {
+		rgba = src
 	} else {
-		rgba = image.NewRGBA(bounds)
-		draw.Draw(rgba, bounds, img, bounds.Min, draw.Src)
+		rgba = image.NewRGBA(image.Rect(0, 0, width, height))
+		draw.Draw(rgba, rgba.Bounds(), img, bounds.Min, draw.Src)
 	}
 
 	opts.Premultiplied = true
@@ -374,6 +372,9 @@ func (r *Renderer) NewTextureFromRGBAWithOptions(width, height int, data []byte,
 	}
 	tex.cleanup = runtime.AddCleanup(tex, func(h textureCleanupHandle) {
 		h.renderer.EnqueueDeferredDestroy(func() {
+			// The cached bind group references the view: drop it first, as
+			// Destroy does, or it leaks and pins the texture.
+			h.renderer.evictTexBindGroup(h.view)
 			if h.sampler != nil {
 				h.sampler.Release()
 			}
@@ -388,6 +389,17 @@ func (r *Renderer) NewTextureFromRGBAWithOptions(width, height int, data []byte,
 	}, handle)
 
 	return tex, nil
+}
+
+// evictTexBindGroup releases the cached bind group of a texture view, if any.
+func (r *Renderer) evictTexBindGroup(view *wgpu.TextureView) {
+	if view == nil || r.texBindGroupCache == nil {
+		return
+	}
+	if bg, ok := r.texBindGroupCache[view]; ok {
+		bg.Release()
+		delete(r.texBindGroupCache, view)
+	}
 }
 
 // UpdateData uploads new pixel data to the entire texture.

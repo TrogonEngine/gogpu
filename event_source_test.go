@@ -449,19 +449,21 @@ func TestButtonToMouseButton(t *testing.T) {
 	tests := []struct {
 		input  gpucontext.Button
 		output gpucontext.MouseButton
+		ok     bool
 	}{
-		{gpucontext.ButtonLeft, gpucontext.MouseButtonLeft},
-		{gpucontext.ButtonRight, gpucontext.MouseButtonRight},
-		{gpucontext.ButtonMiddle, gpucontext.MouseButtonMiddle},
-		{gpucontext.ButtonX1, gpucontext.MouseButton4},
-		{gpucontext.ButtonX2, gpucontext.MouseButton5},
-		{gpucontext.Button(99), gpucontext.MouseButtonLeft},
+		{gpucontext.ButtonLeft, gpucontext.MouseButtonLeft, true},
+		{gpucontext.ButtonRight, gpucontext.MouseButtonRight, true},
+		{gpucontext.ButtonMiddle, gpucontext.MouseButtonMiddle, true},
+		{gpucontext.ButtonX1, gpucontext.MouseButton4, true},
+		{gpucontext.ButtonX2, gpucontext.MouseButton5, true},
+		{gpucontext.ButtonNone, 0, false},
+		{gpucontext.Button(99), 0, false},
 	}
 
 	for _, tt := range tests {
-		got := buttonToMouseButton(tt.input)
-		if got != tt.output {
-			t.Errorf("buttonToMouseButton(%v) = %v, want %v", tt.input, got, tt.output)
+		got, ok := buttonToMouseButton(tt.input)
+		if ok != tt.ok || (ok && got != tt.output) {
+			t.Errorf("buttonToMouseButton(%v) = %v, %v; want %v, %v", tt.input, got, ok, tt.output, tt.ok)
 		}
 	}
 }
