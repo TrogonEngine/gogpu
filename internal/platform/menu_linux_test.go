@@ -376,6 +376,35 @@ func TestHandleEvent_UnknownID_NoPanic(t *testing.T) {
 	m.handleEvent(makeEventArgs(999, "clicked"))
 }
 
+// With a main loop attached, clicked actions run from runPending on the
+// main thread, not on the D-Bus goroutine.
+func TestHandleEvent_ClickedRunsOnMainLoop(t *testing.T) {
+	m := newLinuxMenuState()
+	woken := 0
+	m.attachMainLoop(func() { woken++ })
+	ran := 0
+	m.actions.Store(int32(42), func() { ran++ })
+	m.actions.Store(int32(7), func() { ran += 10 })
+
+	m.handleEvent(makeEventArgs(42, dbusMenuEventClicked))
+	m.handleEventGroup(makeEventGroupArgs([]eventGroupEntry{{id: 7, eventID: dbusMenuEventClicked}}))
+	if ran != 0 {
+		t.Fatalf("actions ran before the main loop polled (ran=%d)", ran)
+	}
+	if woken != 2 {
+		t.Fatalf("WakeUp called %d times, want 2", woken)
+	}
+
+	m.runPending()
+	if ran != 11 {
+		t.Fatalf("runPending ran %d, want both actions (11)", ran)
+	}
+	m.runPending()
+	if ran != 11 {
+		t.Fatal("runPending ran an action twice")
+	}
+}
+
 // --- handleGetGroupProperties ---
 
 func TestHandleGetGroupProperties_KnownID(t *testing.T) {

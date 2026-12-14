@@ -15,6 +15,12 @@ const (
 	XkbMinorOpcodeUseExtension = 0 // negotiate version
 	XkbMinorOpcodeSelectEvents = 1 // subscribe to events
 	XkbMinorOpcodeGetState     = 4 // get current keyboard state
+	// XkbMinorOpcodePerClientFlags sets per-client XKB behaviour.
+	XkbMinorOpcodePerClientFlags = 21
+
+	// xkbPCFDetectableAutoRepeat suppresses the KeyRelease before each
+	// auto-repeat KeyPress.
+	xkbPCFDetectableAutoRepeat = 1 << 0
 
 	// XKB event sub-types (byte 1 of the XKB event).
 	XkbStateNotify = 2
@@ -80,7 +86,43 @@ func (c *Connection) InitXkb() (*XkbExtension, error) {
 		return nil, fmt.Errorf("xkb: SelectEvents failed: %w", err)
 	}
 
+	// Step 5: detectable auto-repeat (ADR-033). Per-client flags apply only
+	// to the connection that sets them, so this must be the connection that
+	// receives the key events. Without it a held key arrives as
+	// KeyRelease+KeyPress pairs, indistinguishable from real releases.
+	if ok, err := c.xkbSetDetectableAutoRepeat(xkb.MajorOpcode); err != nil || !ok {
+		logger().Debug("xkb: detectable auto-repeat unavailable", "err", err)
+	}
+
 	return xkb, nil
+}
+
+// xkbSetDetectableAutoRepeat sends XkbPerClientFlags turning on detectable
+// auto-repeat, and reports whether the server supports it.
+func (c *Connection) xkbSetDetectableAutoRepeat(majorOpcode uint8) (bool, error) {
+	e := NewEncoder(c.byteOrder)
+	e.PutUint8(majorOpcode)
+	e.PutUint8(XkbMinorOpcodePerClientFlags)
+	e.PutUint16(7) // request length: 28 bytes / 4
+	e.PutUint16(XkbUseCoreKbd)
+	e.PutUint16(0)                          // pad
+	e.PutUint32(xkbPCFDetectableAutoRepeat) // change
+	e.PutUint32(xkbPCFDetectableAutoRepeat) // value
+	e.PutUint32(0)                          // ctrlsToChange
+	e.PutUint32(0)                          // autoCtrls
+	e.PutUint32(0)                          // autoCtrlValues
+
+	reply, err := c.sendRequestWithReply(e.Bytes())
+	if err != nil {
+		return false, err
+	}
+	if len(reply) < 16 {
+		return false, fmt.Errorf("xkb: PerClientFlags reply too short (%d bytes)", len(reply))
+	}
+	d := NewDecoder(c.byteOrder, reply[8:16])
+	supported, _ := d.Uint32()
+	value, _ := d.Uint32()
+	return supported&value&xkbPCFDetectableAutoRepeat != 0, nil
 }
 
 // xkbUseExtension sends an XkbUseExtension request (minor opcode 0) and returns

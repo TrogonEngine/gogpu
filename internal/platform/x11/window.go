@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"os"
+	"slices"
 )
 
 // WindowConfig holds configuration for creating a window.
@@ -243,35 +244,73 @@ func (c *Connection) DestroyWindow(window ResourceID) error {
 	return nil
 }
 
+// changePropertyHeaderUnits is the size of a ChangeProperty request without
+// its data, in 4-byte units.
+const changePropertyHeaderUnits = 6
+
 // ChangeProperty changes a window property.
+//
+// Data larger than one request can carry (the 16-bit request length caps a
+// request at MaxRequestLength units, 256 KiB without BIG-REQUESTS) is sent as
+// several requests: the first with mode, the rest appending (or, for
+// PropModePrepend, prepending in reverse order), so the property ends up the
+// same as with a single request.
 func (c *Connection) ChangeProperty(window ResourceID, property, propType Atom, format uint8, mode uint8, data []byte) error {
-	dataLen := len(data)
-	// Number of data elements (based on format)
-	var numElements uint32
+	unit := 0
 	switch format {
 	case 8:
-		numElements = uint32(dataLen)
+		unit = 1
 	case 16:
-		numElements = uint32(dataLen / 2)
+		unit = 2
 	case 32:
-		numElements = uint32(dataLen / 4)
+		unit = 4
 	default:
 		return fmt.Errorf("x11: invalid property format %d", format)
 	}
 
-	// Request length in 4-byte units
-	reqLen := uint16(6 + (dataLen+3)/4)
+	maxUnits := 0xFFFF
+	if c.setup != nil && c.setup.MaxRequestLength > changePropertyHeaderUnits {
+		maxUnits = int(c.setup.MaxRequestLength)
+	}
+	// Whole 4-byte units, which also keeps every chunk a whole number of
+	// format-sized elements.
+	maxChunk := (maxUnits - changePropertyHeaderUnits) * 4
 
+	if len(data) <= maxChunk {
+		return c.changePropertyRequest(window, property, propType, format, mode, data, unit)
+	}
+
+	var chunks [][]byte
+	for off := 0; off < len(data); off += maxChunk {
+		chunks = append(chunks, data[off:min(off+maxChunk, len(data))])
+	}
+	if mode == PropModePrepend {
+		slices.Reverse(chunks)
+	}
+	for i, chunk := range chunks {
+		m := mode
+		if i > 0 && mode == PropModeReplace {
+			m = PropModeAppend
+		}
+		if err := c.changePropertyRequest(window, property, propType, format, m, chunk, unit); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// changePropertyRequest sends one ChangeProperty request; data must fit in it.
+func (c *Connection) changePropertyRequest(window ResourceID, property, propType Atom, format, mode uint8, data []byte, unit int) error {
 	e := NewEncoder(c.byteOrder)
 	e.PutUint8(OpcodeChangeProperty)
 	e.PutUint8(mode)
-	e.PutUint16(reqLen)
+	e.PutUint16(uint16(changePropertyHeaderUnits + (len(data)+3)/4))
 	e.PutUint32(uint32(window))
 	e.PutUint32(uint32(property))
 	e.PutUint32(uint32(propType))
 	e.PutUint8(format)
 	e.PutPadN(3) // unused
-	e.PutUint32(numElements)
+	e.PutUint32(uint32(len(data) / unit))
 	e.PutBytes(data)
 	e.PutPad()
 
@@ -398,6 +437,13 @@ func (c *Connection) SetNetWMIcon(window ResourceID, atoms *StandardAtoms, img i
 // It returns the property value as raw bytes, the actual type atom, and the format (8/16/32).
 // If the property does not exist, it returns nil data with no error.
 func (c *Connection) GetProperty(window ResourceID, property, reqType Atom, longOffset, longLength uint32, deleteAfter bool) (data []byte, actualType Atom, format uint8, err error) {
+	data, actualType, format, _, err = c.getProperty(window, property, reqType, longOffset, longLength, deleteAfter)
+	return data, actualType, format, err
+}
+
+// getProperty is GetProperty that also returns bytes_after, the length of
+// the value left past the part returned.
+func (c *Connection) getProperty(window ResourceID, property, reqType Atom, longOffset, longLength uint32, deleteAfter bool) (data []byte, actualType Atom, format uint8, bytesAfter uint32, err error) {
 	var deleteByte uint8
 	if deleteAfter {
 		deleteByte = 1
@@ -415,24 +461,24 @@ func (c *Connection) GetProperty(window ResourceID, property, reqType Atom, long
 
 	reply, err := c.sendRequestWithReply(e.Bytes())
 	if err != nil {
-		return nil, AtomNone, 0, fmt.Errorf("x11: GetProperty failed: %w", err)
+		return nil, AtomNone, 0, 0, fmt.Errorf("x11: GetProperty failed: %w", err)
 	}
 
 	// Reply format:
 	// [1:reply][1:format][2:seq][4:replyLength][4:type][4:bytesAfter][4:valueLength][12:unused][value...]
 	if len(reply) < 32 {
-		return nil, AtomNone, 0, fmt.Errorf("x11: GetProperty reply too short (%d bytes)", len(reply))
+		return nil, AtomNone, 0, 0, fmt.Errorf("x11: GetProperty reply too short (%d bytes)", len(reply))
 	}
 
 	format = reply[1]
 	d := NewDecoder(c.byteOrder, reply[8:])
 	typeAtom, _ := d.Uint32()
 	actualType = Atom(typeAtom)
-	_, _ = d.Uint32() // bytesAfter
+	bytesAfter, _ = d.Uint32()
 	valueLen, _ := d.Uint32()
 
 	if actualType == AtomNone || valueLen == 0 {
-		return nil, actualType, format, nil
+		return nil, actualType, format, bytesAfter, nil
 	}
 
 	// Value data starts at byte 32
@@ -447,10 +493,10 @@ func (c *Connection) GetProperty(window ResourceID, property, reqType Atom, long
 	}
 
 	if uint32(len(reply)) < 32+dataLen {
-		return nil, actualType, format, fmt.Errorf("x11: GetProperty reply data truncated")
+		return nil, actualType, format, bytesAfter, fmt.Errorf("x11: GetProperty reply data truncated")
 	}
 
-	return reply[32 : 32+dataLen], actualType, format, nil
+	return reply[32 : 32+dataLen], actualType, format, bytesAfter, nil
 }
 
 // ConfigureWindow configures window position and size.

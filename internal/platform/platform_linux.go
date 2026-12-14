@@ -235,6 +235,7 @@ func (p *x11Platform) Init() error {
 	p.inner = x11.NewPlatform()
 	p.wakeCh = make(chan struct{}, 1)
 	p.menu = newLinuxMenuState()
+	p.menu.attachMainLoop(p.WakeUp)
 	return nil
 }
 
@@ -300,7 +301,7 @@ func (p *x11Platform) CreateWindow(config Config) (PlatformWindow, error) {
 func translateX11Event(event x11.PlatformEvent, inner *x11.Platform, windowID WindowID) Event {
 	switch event.Type {
 	case x11.EventTypeClose:
-		return Event{Type: EventClose, WindowID: windowID}
+		return Event{Type: EventClose, WindowID: windowID, Forced: event.Forced}
 	case x11.EventTypeResize:
 		// X11 reports physical pixel dimensions. Compute logical size from scale factor.
 		physW := event.Width
@@ -359,6 +360,11 @@ func translateX11Event(event x11.PlatformEvent, inner *x11.Platform, windowID Wi
 // then — non-blocking, one at a time — each secondary window's independent
 // connection.
 func (p *x11Platform) PollEvents() Event {
+	// Menu actions clicked since the last poll run here, on the main thread.
+	if p.menu != nil {
+		p.menu.runPending()
+	}
+
 	if e := translateX11Event(p.inner.PollEvents(), p.inner, p.primaryWindowID); e.Type != EventNone {
 		return e
 	}
@@ -594,7 +600,10 @@ func (w *x11PlatformWindow) IsFullscreen() bool {
 
 func (w *x11PlatformWindow) SetHeaderAlignment(_ int) {} // X11 title bar is compositor-controlled
 
-func (w *x11PlatformWindow) Close() { w.inner().CloseWindow() }
+func (w *x11PlatformWindow) Close() {
+	w.inner().CloseWindow()
+	w.platform.WakeUp() // deliver the queued close event from WaitEvents
+}
 
 func (w *x11PlatformWindow) Show() {
 	if err := w.inner().MapWindow(); err != nil {

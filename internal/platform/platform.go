@@ -95,6 +95,11 @@ type Event struct {
 	Mods    gpucontext.Modifiers
 	Type    EventType
 	Focused bool // for focus events: true = gained focus, false = lost focus
+
+	// Forced marks an EventClose for a window that cannot go on: it was
+	// destroyed behind the application's back, or the display connection
+	// failed. Close handlers are not consulted.
+	Forced bool
 }
 
 // IMEEvent is the payload of the IME lifecycle events. Text positions are
