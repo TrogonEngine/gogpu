@@ -2261,8 +2261,11 @@ func (r *Renderer) readbackTexture(src *wgpu.Texture, width, height int, label s
 	}
 	r.submitTracked(cmds)
 
-	// Wait for the copy to land in the staging buffer.
+	// Wait for the copy to land in the staging buffer, then free the
+	// command buffers that completed: headless renderers have no EndFrame
+	// to triage the tracker.
 	r.device.Poll(wgpu.PollWait)
+	r.pollSubmissions()
 
 	pending, err := stagingBuf.MapAsync(wgpu.MapModeRead, 0, bufSize)
 	if err != nil {
