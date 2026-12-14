@@ -3,8 +3,10 @@
 package wayland
 
 import (
+	"runtime"
 	"slices"
 	"testing"
+	"unsafe"
 )
 
 func TestWheelNotchesReachTheInputCallbacks(t *testing.T) {
@@ -59,5 +61,54 @@ func TestRelativeMotionReachesTheInputCallbacksWithUnacceleratedDeltas(t *testin
 	want := []motion{{1<<32 | 2, 12.5, -6, 5, -2.25}}
 	if !slices.Equal(reached, want) {
 		t.Errorf("relative motion reached: %v, want %v", reached, want)
+	}
+}
+
+// TestToplevelConfigureTracksTiling: any tiled_* state in
+// xdg_toplevel.configure marks the window tiled, and a configure without
+// one clears it, with or without CSD.
+func TestToplevelConfigureTracksTiling(t *testing.T) {
+	const toplevel = uintptr(0x7e57)
+	h := &LibwaylandHandle{inputCallbacks: &InputCallbacks{}}
+	toplevelHandlesMu.Lock()
+	toplevelHandles[toplevel] = h
+	toplevelHandlesMu.Unlock()
+	t.Cleanup(func() {
+		toplevelHandlesMu.Lock()
+		delete(toplevelHandles, toplevel)
+		toplevelHandlesMu.Unlock()
+	})
+
+	configure := func(states ...uint32) {
+		// struct wl_array { size_t size; size_t alloc; void *data; }
+		arr := &struct {
+			size, alloc uint64
+			data        *uint32
+		}{size: uint64(len(states) * 4), alloc: uint64(len(states) * 4)}
+		if len(states) > 0 {
+			arr.data = &states[0]
+		}
+		inputToplevelConfigureCb(0, toplevel, 800, 600, uintptr(unsafe.Pointer(arr)))
+		runtime.KeepAlive(arr)
+		runtime.KeepAlive(states)
+	}
+
+	steps := []struct {
+		name   string
+		states []uint32
+		want   bool
+	}{
+		{"floating and activated", []uint32{4}, false},
+		{"tiled left", []uint32{XdgToplevelStateTiledLeft, 4}, true},
+		{"floating again", nil, false},
+		{"tiled on all edges", []uint32{XdgToplevelStateTiledTop, XdgToplevelStateTiledBottom, XdgToplevelStateTiledLeft, XdgToplevelStateTiledRight}, true},
+		{"maximized only", []uint32{1}, false},
+		{"tiled right", []uint32{XdgToplevelStateTiledRight}, true},
+	}
+	for _, s := range steps {
+		configure(s.states...)
+		if got := h.IsTiled(); got != s.want {
+			t.Errorf("%s: IsTiled() = %v, want %v", s.name, got, s.want)
+		}
 	}
 }

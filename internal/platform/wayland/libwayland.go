@@ -178,6 +178,10 @@ type LibwaylandHandle struct {
 	inputTouch     uintptr         // wl_touch* for main surface
 	inputCallbacks *InputCallbacks // Go callbacks for input events
 
+	// tiled is true while the last xdg_toplevel.configure had any tiled_*
+	// state: the compositor then owns the window's size.
+	tiled atomic.Bool
+
 	// Pointer constraints (zwp_pointer_constraints_v1 + zwp_relative_pointer_v1)
 	pointerConstraintsMgr uintptr // zwp_pointer_constraints_v1* manager proxy
 	relativePointerMgr    uintptr // zwp_relative_pointer_manager_v1* proxy

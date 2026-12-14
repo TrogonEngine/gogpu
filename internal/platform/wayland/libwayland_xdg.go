@@ -617,6 +617,12 @@ func (h *LibwaylandHandle) RequestContentSize(width, height int) {
 	_ = h.flush()
 }
 
+// IsTiled reports whether the compositor last configured the window tiled
+// (any xdg_toplevel tiled_* state), when it owns the window's size.
+func (h *LibwaylandHandle) IsTiled() bool {
+	return h.tiled.Load()
+}
+
 // setRequestedContentSize records a client-chosen content size, so that
 // windowGeometry and the damage in xdgSurfaceConfigureCb use it.
 func (h *LibwaylandHandle) setRequestedContentSize(width, height int) {

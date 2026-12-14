@@ -596,6 +596,12 @@ func inputToplevelConfigureCb(data, toplevel, width, height, states uintptr) {
 
 	// Parse states array for maximized (1), fullscreen (2), and activated (4).
 	// wl_array layout on 64-bit: { uint64 size, uint64 alloc, uintptr data }
+	// Tiled states (5-8) are tracked with or without CSD: a tiled window's
+	// size belongs to the compositor (RequestContentSize).
+	h.tiled.Store(wlArrayContainsUint32(states, XdgToplevelStateTiledLeft) ||
+		wlArrayContainsUint32(states, XdgToplevelStateTiledRight) ||
+		wlArrayContainsUint32(states, XdgToplevelStateTiledTop) ||
+		wlArrayContainsUint32(states, XdgToplevelStateTiledBottom))
 	var activated bool
 	if states != 0 {
 		activated = wlArrayContainsUint32(states, 4) // xdg_toplevel_state::activated

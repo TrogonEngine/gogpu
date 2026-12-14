@@ -404,8 +404,9 @@ func (a *App) SetMaxSize(width, height int) {
 // RequestSize requests the primary window to resize its content area to the
 // given logical size in DIP (device-independent pixels). Non-positive dimensions
 // are ignored. The size is clamped to any configured min/max constraints.
-// The request is ignored when the window is in fullscreen mode. On Wayland,
-// this is advisory — the compositor may reject the request for tiled windows.
+// The request is ignored when the window is in fullscreen mode. On Wayland
+// it is also ignored while the window is maximized or tiled, where the
+// compositor owns the size; otherwise OnResize reports the new size.
 func (a *App) RequestSize(width, height int) {
 	if width <= 0 || height <= 0 {
 		return
