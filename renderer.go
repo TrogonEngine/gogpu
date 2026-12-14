@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"log/slog"
 	"math"
 	"os"
 	"sync"
@@ -406,6 +405,8 @@ func newRenderer(platWin platform.PlatformWindow, cfg *Config) (r *Renderer, err
 // or display. The zero-argument form uses the deterministic Pure-Go software
 // backend, which is suitable for golden tests and CI. An optional graphics API
 // can be supplied when a headless render must exercise another backend.
+// GraphicsAPIGLES is not supported: the GLES backend opens its device through
+// a window surface, so it is rejected with an error.
 //
 // The returned renderer owns a GPU device and must be released with Destroy
 // followed by ReleaseInstance when it is no longer needed. RenderToImage is
@@ -437,6 +438,9 @@ func newHeadlessRendererWithRuntime(graphicsAPI []types.GraphicsAPI, runtime hea
 	if len(graphicsAPI) == 1 {
 		api = graphicsAPI[0]
 	}
+	if api == types.GraphicsAPIGLES {
+		return nil, errors.New("gogpu: NewHeadlessRenderer does not support GLES: its device needs a window surface")
+	}
 
 	r := &Renderer{
 		powerPreference: gputypes.PowerPreferenceHighPerformance,
@@ -447,6 +451,9 @@ func newHeadlessRendererWithRuntime(graphicsAPI []types.GraphicsAPI, runtime hea
 		r.ReleaseInstance()
 		return nil, err
 	}
+	// No surface is configured, so the target takes the renderer's format,
+	// as RenderToImage's offscreen target does.
+	r.primary.format = r.surfaceFormat
 	if err := runtime.initAdapterDevice(r); err != nil {
 		r.Destroy()
 		r.ReleaseInstance()
@@ -502,7 +509,7 @@ func (r *Renderer) initAdapterDevice(surfaceHint *wgpu.Surface) error {
 		return fmt.Errorf("%w: request adapter: %w", ErrNoGPU, err)
 	}
 	info := r.adapter.Info()
-	slog.Info("adapter selected", "name", info.Name, "backend", info.Backend, "type", info.DeviceType)
+	slogger().Info("adapter selected", "name", info.Name, "backend", info.Backend, "type", info.DeviceType)
 	r.backendName = "Pure Go (" + info.Backend.String() + ")"
 	r.pixelPresent = info.DeviceType == gputypes.DeviceTypeCPU
 
@@ -542,7 +549,7 @@ func (r *Renderer) configureSurface(ws *RenderTarget) error {
 		ws.state = SurfaceConfigured
 		ws.lostFails = 0 // a successful configure re-arms the loss escalation
 	} else {
-		slog.Debug("gogpu: configureSurface skipping (zero dimensions)",
+		slogger().Debug("gogpu: configureSurface skipping (zero dimensions)",
 			"width", width, "height", height)
 	}
 	return nil
@@ -575,7 +582,7 @@ func resolvePresentMode(caps *wgpu.SurfaceCapabilities, vsync bool) gputypes.Pre
 		if !vsync {
 			mode = gputypes.PresentModeImmediate
 		}
-		slog.Debug("gogpu: no surface capabilities, using default present mode",
+		slogger().Debug("gogpu: no surface capabilities, using default present mode",
 			"mode", mode, "vsync", vsync)
 		return mode
 	}
@@ -598,7 +605,7 @@ func resolvePresentMode(caps *wgpu.SurfaceCapabilities, vsync bool) gputypes.Pre
 		)
 	}
 
-	slog.Debug("gogpu: resolved present mode",
+	slogger().Debug("gogpu: resolved present mode",
 		"mode", mode, "vsync", vsync, "supported", supported)
 	return mode
 }
@@ -612,7 +619,7 @@ func resolveAlphaMode(caps *wgpu.SurfaceCapabilities, transparent bool) gputypes
 		return gputypes.CompositeAlphaModeOpaque
 	}
 	if caps == nil {
-		slog.Debug("gogpu: no surface capabilities, using opaque alpha mode")
+		slogger().Debug("gogpu: no surface capabilities, using opaque alpha mode")
 		return gputypes.CompositeAlphaModeOpaque
 	}
 	for _, mode := range caps.AlphaModes {
@@ -620,7 +627,7 @@ func resolveAlphaMode(caps *wgpu.SurfaceCapabilities, transparent bool) gputypes
 			return mode
 		}
 	}
-	slog.Debug("gogpu: premultiplied alpha unsupported, using opaque alpha mode",
+	slogger().Debug("gogpu: premultiplied alpha unsupported, using opaque alpha mode",
 		"supported", caps.AlphaModes)
 	return gputypes.CompositeAlphaModeOpaque
 }
@@ -636,7 +643,7 @@ func pickPresentMode(supported []gputypes.PresentMode, preferred ...gputypes.Pre
 		}
 	}
 
-	slog.Warn("gogpu: no preferred present mode available, falling back to Fifo",
+	slogger().Warn("gogpu: no preferred present mode available, falling back to Fifo",
 		"supported", supported, "preferred", preferred)
 	return gputypes.PresentModeFifo
 }
@@ -696,7 +703,7 @@ func (ws *RenderTarget) resize(width, height int, device *wgpu.Device, adapter *
 	// width/height consistent with the actual swapchain size.
 	oldWidth, oldHeight := ws.width, ws.height
 
-	slog.Debug("gogpu: surface resize",
+	slogger().Debug("gogpu: surface resize",
 		"oldWidth", oldWidth, "oldHeight", oldHeight,
 		"newWidth", width, "newHeight", height,
 	)
@@ -814,18 +821,18 @@ func (ws *RenderTarget) beginFrame(platWin platform.PlatformWindow, device *wgpu
 func (ws *RenderTarget) recoverFromAcquireError(err error, device *wgpu.Device, adapter *wgpu.Adapter) {
 	switch {
 	case errors.Is(err, wgpu.ErrSurfaceOutdated):
-		slog.Debug("gogpu: surface outdated, reconfiguring", "width", ws.width, "height", ws.height)
+		slogger().Debug("gogpu: surface outdated, reconfiguring", "width", ws.width, "height", ws.height)
 		if ws.width > 0 && ws.height > 0 {
 			if cfgErr := ws.configure(device, adapter); cfgErr != nil {
 				ws.reconfigureFailed(cfgErr)
 			}
 		}
 	case errors.Is(err, wgpu.ErrSurfaceLost):
-		slog.Error("gogpu: surface lost", "err", err)
+		slogger().Error("gogpu: surface lost", "err", err)
 		ws.state = SurfaceLost
 		ws.noteSurfaceLost(err)
 	default:
-		slog.Error("gogpu: surface texture acquire failed", "err", err)
+		slogger().Error("gogpu: surface texture acquire failed", "err", err)
 		if ws.width > 0 && ws.height > 0 {
 			_ = ws.configure(device, adapter)
 		}
@@ -841,11 +848,11 @@ func (ws *RenderTarget) recoverFromAcquireError(err error, device *wgpu.Device, 
 // surface. Render-thread only.
 func (ws *RenderTarget) reconfigureFailed(err error) {
 	if errors.Is(err, wgpu.ErrSurfaceZeroArea) {
-		slog.Debug("gogpu: surface has zero area, waiting for restore", "width", ws.width, "height", ws.height)
+		slogger().Debug("gogpu: surface has zero area, waiting for restore", "width", ws.width, "height", ws.height)
 		ws.state = SurfaceReady
 		return
 	}
-	slog.Error("gogpu: reconfigure after outdated failed", "err", err)
+	slogger().Error("gogpu: reconfigure after outdated failed", "err", err)
 	ws.state = SurfaceLost
 	ws.noteSurfaceLost(err)
 }
@@ -1083,7 +1090,7 @@ func (ws *RenderTarget) present() (reconfigured, presented bool) {
 	// Mirror recoverFromAcquireError: outdated is expected (resize/DPI/monitor),
 	// not an error — reconfigure and signal the caller to re-render.
 	if errors.Is(err, wgpu.ErrSurfaceOutdated) {
-		slog.Debug("gogpu: surface outdated on present, reconfiguring", "width", ws.width, "height", ws.height)
+		slogger().Debug("gogpu: surface outdated on present, reconfiguring", "width", ws.width, "height", ws.height)
 		if ws.width > 0 && ws.height > 0 {
 			if cfgErr := ws.configure(ws.renderer.device, ws.renderer.adapter); cfgErr != nil {
 				ws.reconfigureFailed(cfgErr)
@@ -1094,12 +1101,12 @@ func (ws *RenderTarget) present() (reconfigured, presented bool) {
 		return false, false
 	}
 	if errors.Is(err, wgpu.ErrSurfaceLost) {
-		slog.Error("gogpu: surface lost on present", "err", err)
+		slogger().Error("gogpu: surface lost on present", "err", err)
 		ws.state = SurfaceLost
 		ws.noteSurfaceLost(err)
 		return false, false
 	}
-	slog.Error("PRESENT ERROR", "err", err)
+	slogger().Error("PRESENT ERROR", "err", err)
 	return false, false
 }
 
@@ -1335,7 +1342,7 @@ func (ws *RenderTarget) releaseTexQuadUniformChunks() {
 // submitFrameEncoder finishes and submits the framework-owned shared encoder.
 func (ws *RenderTarget) submitFrameEncoder(r *Renderer) {
 	if err := ws.endTexturedQuadPass(); err != nil {
-		slog.Error("finish textured quad render pass failed", "err", err)
+		slogger().Error("finish textured quad render pass failed", "err", err)
 		return
 	}
 	encoder := ws.frameEncoder
@@ -1345,7 +1352,7 @@ func (ws *RenderTarget) submitFrameEncoder(r *Renderer) {
 	}
 	commands, err := encoder.Finish()
 	if err != nil {
-		slog.Error("finish shared frame encoder failed", "err", err)
+		slogger().Error("finish shared frame encoder failed", "err", err)
 		return
 	}
 	r.submitTracked(commands)
@@ -1450,7 +1457,7 @@ func (ws *RenderTarget) abortTexturedQuadPassState() {
 		// The frame is being abandoned and its encoder discarded, so a failed
 		// End changes nothing here; log it so the diagnostic is not lost.
 		if err := ws.texturedQuadPass.End(); err != nil {
-			slog.Warn("gogpu: end textured quad pass during abort", "err", err)
+			slogger().Warn("gogpu: end textured quad pass during abort", "err", err)
 		}
 		ws.texturedQuadPass = nil
 	}
@@ -1492,13 +1499,13 @@ func (ws *RenderTarget) drawDebugOverlays() {
 		return
 	}
 	if err := ws.endTexturedQuadPass(); err != nil {
-		slog.Error("gogpu: end textured quad pass before debug overlays failed", "err", err)
+		slogger().Error("gogpu: end textured quad pass before debug overlays failed", "err", err)
 		return
 	}
 
 	encoder, err := ws.ensureFrameEncoder()
 	if err != nil {
-		slog.Error("gogpu: debug overlay encoder unavailable", "err", err)
+		slogger().Error("gogpu: debug overlay encoder unavailable", "err", err)
 		return
 	}
 
@@ -1595,14 +1602,14 @@ func (ws *RenderTarget) ensureCompositionTexture() {
 		Usage:         wgpu.TextureUsageRenderAttachment | wgpu.TextureUsageTextureBinding,
 	})
 	if err != nil {
-		slog.Error("gogpu: create composition texture failed", "err", err)
+		slogger().Error("gogpu: create composition texture failed", "err", err)
 		return
 	}
 
 	view, err := ws.renderer.device.CreateTextureView(tex, nil)
 	if err != nil {
 		tex.Release()
-		slog.Error("gogpu: create composition texture view failed", "err", err)
+		slogger().Error("gogpu: create composition texture view failed", "err", err)
 		return
 	}
 
@@ -1655,19 +1662,19 @@ func (r *Renderer) blitComposToSwapchain(ws *RenderTarget) {
 		return
 	}
 	if err := ws.endTexturedQuadPass(); err != nil {
-		slog.Error("gogpu: end textured quad pass before composition blit failed", "err", err)
+		slogger().Error("gogpu: end textured quad pass before composition blit failed", "err", err)
 		return
 	}
 	if !r.blitPipeline.Inited {
 		if err := r.initBlitPipeline(); err != nil {
-			slog.Error("gogpu: blit pipeline init failed", "err", err)
+			slogger().Error("gogpu: blit pipeline init failed", "err", err)
 			return
 		}
 	}
 
 	encoder, err := ws.ensureFrameEncoder()
 	if err != nil {
-		slog.Error("gogpu: blit encoder unavailable", "err", err)
+		slogger().Error("gogpu: blit encoder unavailable", "err", err)
 		return
 	}
 
@@ -1677,7 +1684,7 @@ func (r *Renderer) blitComposToSwapchain(ws *RenderTarget) {
 	// (BeginFrame), where VSync guarantees GPU completion.
 	texBindGrp, err := r.blitPipeline.BlitToSwapchain(encoder, ws.currentView, ws.composView, ws.width, ws.height)
 	if err != nil {
-		slog.Error("gogpu: blit to swapchain failed", "err", err)
+		slogger().Error("gogpu: blit to swapchain failed", "err", err)
 		return
 	}
 	ws.pendingBlitBindGroup = texBindGrp
@@ -1707,7 +1714,7 @@ func (ws *RenderTarget) clear(red, green, blue, alpha float64) {
 // Called by EndFrame if no draw calls consumed the pending clear.
 func (ws *RenderTarget) flushClear(device *wgpu.Device, r *Renderer) bool {
 	if err := ws.endTexturedQuadPass(); err != nil {
-		slog.Error("end textured quad pass before clear failed", "err", err)
+		slogger().Error("end textured quad pass before clear failed", "err", err)
 		return false
 	}
 	if !ws.hasPendingClear || ws.currentView == nil {
@@ -1720,7 +1727,7 @@ func (ws *RenderTarget) flushClear(device *wgpu.Device, r *Renderer) bool {
 		var err error
 		encoder, err = device.CreateCommandEncoder(&wgpu.CommandEncoderDescriptor{Label: "Clear"})
 		if err != nil {
-			slog.Error("create clear command encoder failed", "err", err)
+			slogger().Error("create clear command encoder failed", "err", err)
 			return false
 		}
 	}
@@ -1741,7 +1748,7 @@ func (ws *RenderTarget) flushClear(device *wgpu.Device, r *Renderer) bool {
 		} else {
 			encoder.DiscardEncoding()
 		}
-		slog.Error("begin clear render pass failed", "err", err)
+		slogger().Error("begin clear render pass failed", "err", err)
 		return false
 	}
 
@@ -1751,7 +1758,7 @@ func (ws *RenderTarget) flushClear(device *wgpu.Device, r *Renderer) bool {
 		} else {
 			encoder.DiscardEncoding()
 		}
-		slog.Error("end clear render pass failed", "err", err)
+		slogger().Error("end clear render pass failed", "err", err)
 		return false
 	}
 	ws.hasPendingClear = false
@@ -1762,7 +1769,7 @@ func (ws *RenderTarget) flushClear(device *wgpu.Device, r *Renderer) bool {
 
 	commands, err := encoder.Finish()
 	if err != nil {
-		slog.Error("finish clear command encoder failed", "err", err)
+		slogger().Error("finish clear command encoder failed", "err", err)
 		return false
 	}
 
@@ -1779,7 +1786,7 @@ func (r *Renderer) submitTracked(commands *wgpu.CommandBuffer) {
 		if errors.Is(err, wgpu.ErrDeviceLost) {
 			r.recordDeviceLost(err)
 		}
-		slog.Error("submit failed", "err", err)
+		slogger().Error("submit failed", "err", err)
 		// Never tracked, so nothing else frees it.
 		commands.Release()
 		return
@@ -2109,7 +2116,7 @@ func (r *Renderer) drawTexturedQuad(ws *RenderTarget, tex *Texture, opts DrawTex
 	// HiDPI diagnostic logging (first 3 frames per surface to avoid spam).
 	if ws.presentLogCount < 3 {
 		ws.presentLogCount++
-		slog.Debug("gogpu: drawTexturedQuad",
+		slogger().Debug("gogpu: drawTexturedQuad",
 			"quadW", opts.Width, "quadH", opts.Height,
 			"texW", tex.width, "texH", tex.height,
 			"surfaceW", ws.width, "surfaceH", ws.height,

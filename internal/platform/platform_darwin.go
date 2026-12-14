@@ -4,7 +4,6 @@ package platform
 
 import (
 	"fmt"
-	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -1827,7 +1826,7 @@ func (p *darwinPlatform) applyMenu(items []MenuItem) {
 				p.addPlatformItem(appMenu, item)
 			}
 		default:
-			slog.Warn("gogpu: macOS menu bar requires submenus — leaf item skipped",
+			logger().Warn("gogpu: macOS menu bar requires submenus — leaf item skipped",
 				"title", item.Title)
 		}
 	}
