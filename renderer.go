@@ -896,7 +896,9 @@ func (r *Renderer) endFrameForSurface(ws *RenderTarget) bool {
 
 	ws.drawDebugOverlays()
 
-	ws.submitFrameEncoder(r)
+	if err := ws.submitFrameEncoder(r); err != nil {
+		slog.Error("gogpu: submit frame failed", "err", err)
+	}
 	ws.frameNumber++
 	// Request frame callback BEFORE present (winit pre_present_notify pattern).
 	// Wayland spec: "The frame request will take effect on the next commit."
@@ -1246,22 +1248,21 @@ func (ws *RenderTarget) releaseTexQuadUniformChunks() {
 }
 
 // submitFrameEncoder finishes and submits the framework-owned shared encoder.
-func (ws *RenderTarget) submitFrameEncoder(r *Renderer) {
+// On failure the encoder is dropped and its work is lost.
+func (ws *RenderTarget) submitFrameEncoder(r *Renderer) error {
 	if err := ws.endTexturedQuadPass(); err != nil {
-		slog.Error("finish textured quad render pass failed", "err", err)
-		return
+		return err
 	}
 	encoder := ws.frameEncoder
 	ws.frameEncoder = nil
 	if encoder == nil {
-		return
+		return nil
 	}
 	commands, err := encoder.Finish()
 	if err != nil {
-		slog.Error("finish shared frame encoder failed", "err", err)
-		return
+		return fmt.Errorf("gogpu: finish shared frame encoder: %w", err)
 	}
-	r.submitTracked(commands)
+	return r.submitTracked(commands)
 }
 
 // endTexturedQuadPass closes the pass used by the current contiguous textured
@@ -1678,21 +1679,23 @@ func (ws *RenderTarget) flushClear(device *wgpu.Device, r *Renderer) bool {
 		return false
 	}
 
-	r.submitTracked(commands)
+	if err := r.submitTracked(commands); err != nil {
+		slog.Error("submit clear failed", "err", err)
+		return false
+	}
 	return true
 }
 
 // submitTracked submits commands with non-blocking tracking.
 // The command buffer is stored and released only when GPU finishes using it.
 // BUG-GOGPU-004: HAL manages fences internally — single vkQueueSubmit per frame.
-func (r *Renderer) submitTracked(commands *wgpu.CommandBuffer) {
+func (r *Renderer) submitTracked(commands *wgpu.CommandBuffer) error {
 	subIdx, err := r.device.Queue().Submit(commands)
 	if err != nil {
 		if errors.Is(err, wgpu.ErrDeviceLost) {
 			r.recordDeviceLost(err)
 		}
-		slog.Error("submit failed", "err", err)
-		return
+		return fmt.Errorf("gogpu: submit: %w", err)
 	}
 	// Where the backend exposes a health check (DX12's DEVICE_REMOVED
 	// diagnostics today; nil elsewhere), a lost device is detected here even
@@ -1701,6 +1704,7 @@ func (r *Renderer) submitTracked(commands *wgpu.CommandBuffer) {
 		r.recordDeviceLost(herr)
 	}
 	r.tracker.track(subIdx, commands)
+	return nil
 }
 
 // Size returns the current render target size.
@@ -1784,7 +1788,9 @@ func (r *Renderer) DrawTriangle(clearR, clearG, clearB, clearA float64) error {
 	// shared textured-quad encoder first so a triangle interleaved with quads
 	// cannot overtake the earlier draws while the quad pass is still open.
 	if ws.frameEncoder != nil {
-		ws.submitFrameEncoder(r)
+		if err := ws.submitFrameEncoder(r); err != nil {
+			return err
+		}
 	}
 
 	// Initialize pipeline on first use
@@ -1828,9 +1834,7 @@ func (r *Renderer) DrawTriangle(clearR, clearG, clearB, clearA float64) error {
 	}
 
 	// Submit with fence tracking (command buffer released when GPU done)
-	r.submitTracked(commands)
-
-	return nil
+	return r.submitTracked(commands)
 }
 
 // initTexturedQuadPipeline creates the GPU resources for textured quad rendering.
@@ -2171,11 +2175,16 @@ func (r *Renderer) RenderToImage(width, height int, draw func(*Context)) (*image
 	ctx := newContext(r, 1.0)
 	draw(ctx)
 	// Flush Context.Clear() calls that were deferred as a pending clear.
-	synthetic.flushClear(r.device, r)
+	if !synthetic.flushClear(r.device, r) {
+		synthetic.discardFrameEncoder()
+		return nil, errors.New("gogpu: RenderToImage: clear failed")
+	}
 	// Window frames submit their shared encoder in EndFrame. RenderToImage has
 	// no window lifecycle, so finish the synthetic frame before issuing the
 	// readback command buffer below.
-	synthetic.submitFrameEncoder(r)
+	if err := synthetic.submitFrameEncoder(r); err != nil {
+		return nil, fmt.Errorf("gogpu: RenderToImage: %w", err)
+	}
 
 	return r.renderToImageReadback(offscreen, texFmt, width, height)
 }
@@ -2259,7 +2268,9 @@ func (r *Renderer) readbackTexture(src *wgpu.Texture, width, height int, label s
 	if err != nil {
 		return fmt.Errorf("gogpu: %s: finish encoder: %w", label, err)
 	}
-	r.submitTracked(cmds)
+	if err := r.submitTracked(cmds); err != nil {
+		return fmt.Errorf("gogpu: %s: %w", label, err)
+	}
 
 	// Wait for the copy to land in the staging buffer, then free the
 	// command buffers that completed: headless renderers have no EndFrame
