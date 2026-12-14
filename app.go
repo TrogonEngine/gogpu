@@ -729,6 +729,7 @@ func (a *App) initPlatform() (platform.PlatformWindow, error) {
 	// Create primary platform window.
 	platWindow, err := a.manager.CreateWindow(platform.Config{
 		Title:       a.config.Title,
+		AppID:       a.config.AppID,
 		Width:       a.config.Width,
 		Height:      a.config.Height,
 		Resizable:   a.config.Resizable,
