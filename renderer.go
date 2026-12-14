@@ -1956,6 +1956,15 @@ func (r *Renderer) initTexturedQuadPipeline() error {
 // getOrCreateTexBindGroup returns a cached bind group for the texture, or creates one.
 // This avoids creating a new GPU bind group for every draw call with the same texture.
 func (r *Renderer) getOrCreateTexBindGroup(tex *Texture) (*wgpu.BindGroup, error) {
+	// A nil view would be cached as the nil key and served for every later
+	// destroyed texture.
+	if tex == nil {
+		return nil, ErrTextureNil
+	}
+	if tex.view == nil || tex.sampler == nil {
+		return nil, ErrTextureDestroyed
+	}
+
 	// Initialize cache lazily
 	if r.texBindGroupCache == nil {
 		r.texBindGroupCache = make(map[*wgpu.TextureView]*wgpu.BindGroup)

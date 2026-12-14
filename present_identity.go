@@ -72,6 +72,11 @@ func (ws *RenderTarget) materializeIdentityPresent() {
 		return
 	}
 	ws.identityPresent = nil
+	// The texture may have been destroyed after PresentTexture deferred it.
+	if err := validateTexture(tex); err != nil {
+		slog.Error("gogpu: deferred PresentTexture skipped", "err", err)
+		return
+	}
 	if err := ws.renderer.drawTexturedQuad(ws, tex, fullSurfaceQuad(ws)); err != nil {
 		slog.Error("gogpu: deferred PresentTexture draw failed", "err", err)
 	}

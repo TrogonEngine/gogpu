@@ -330,8 +330,8 @@ func (c *Context) PresentTexture(tex any) error {
 	if !ok {
 		return fmt.Errorf("gogpu: PresentTexture expects *gogpu.Texture, got %T", tex)
 	}
-	if t == nil {
-		return fmt.Errorf("gogpu: PresentTexture called with nil *Texture")
+	if err := validateTexture(t); err != nil {
+		return fmt.Errorf("gogpu: PresentTexture: %w", err)
 	}
 	ws := c.activeSurface()
 	slog.Debug("gogpu: PresentTexture",
