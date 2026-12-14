@@ -3,6 +3,7 @@
 package x11
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -119,7 +120,7 @@ func TestChangePropertySplitsDataLargerThanOneRequest(t *testing.T) {
 		}
 		joined = append(joined, r.data...)
 	}
-	if string(joined) != string(data) {
+	if !bytes.Equal(joined, data) {
 		t.Error("chunks do not reassemble the property data")
 	}
 }

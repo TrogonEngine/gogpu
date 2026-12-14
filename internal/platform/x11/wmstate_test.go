@@ -3,6 +3,7 @@
 package x11
 
 import (
+	"bytes"
 	"encoding/binary"
 	"testing"
 )
@@ -123,7 +124,7 @@ func TestStartupFullscreenSetsNetWMStateProperty(t *testing.T) {
 	var found bool
 	for _, cp := range changeProperties(rec.take()) {
 		if cp.property == p.atoms.NetWMState {
-			found = cp.typ == AtomAtom && string(cp.value) == string(atomList(p.atoms.NetWMStateFullscreen))
+			found = cp.typ == AtomAtom && bytes.Equal(cp.value, atomList(p.atoms.NetWMStateFullscreen))
 		}
 	}
 	if !found {

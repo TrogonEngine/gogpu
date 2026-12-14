@@ -284,23 +284,23 @@ func (p *Platform) convertSelectionTarget(requestor ResourceID, target, property
 		format uint8 = 8
 		data   []byte
 	)
-	switch {
-	case target == AtomNone:
+	switch target {
+	case AtomNone:
 		return false
-	case target == p.atoms.Targets:
+	case p.atoms.Targets:
 		typ, format = AtomAtom, 32
 		for _, t := range p.selectionTargets() {
 			data = binary.LittleEndian.AppendUint32(data, uint32(t))
 		}
-	case target == p.atoms.Timestamp:
+	case p.atoms.Timestamp:
 		typ, format = AtomInteger, 32
 		data = binary.LittleEndian.AppendUint32(nil, uint32(ownTime))
-	case target == p.atoms.UTF8String, target == p.atoms.TextPlainUTF8:
+	case p.atoms.UTF8String, p.atoms.TextPlainUTF8:
 		typ, data = target, []byte(text)
-	case target == p.atoms.Text:
+	case p.atoms.Text:
 		// TEXT lets the owner pick the encoding (ICCCM 2.7.1).
 		typ, data = p.atoms.UTF8String, []byte(text)
-	case target == AtomString:
+	case AtomString:
 		typ, data = AtomString, latin1(text)
 	default:
 		return false

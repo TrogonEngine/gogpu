@@ -15,7 +15,7 @@ const (
 	XkbMinorOpcodeUseExtension = 0 // negotiate version
 	XkbMinorOpcodeSelectEvents = 1 // subscribe to events
 	XkbMinorOpcodeGetState     = 4 // get current keyboard state
-	// XkbMinorOpcodePerClientFlags sets per-client XKB behaviour.
+	// XkbMinorOpcodePerClientFlags sets per-client XKB behavior.
 	XkbMinorOpcodePerClientFlags = 21
 
 	// xkbPCFDetectableAutoRepeat suppresses the KeyRelease before each
