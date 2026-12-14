@@ -29,7 +29,7 @@ func TestRenderer_ClearThenDrawTriangleKeepsTriangle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The built-in triangle is red; the background is DrawTriangle's colour.
+	// The built-in triangle is red; the background is DrawTriangle's color.
 	if e := img.RGBAAt(0, 0); e.B != 255 || e.R != 0 {
 		t.Fatalf("corner pixel = %v, want DrawTriangle's background (blue), not the earlier Clear (red)", e)
 	}

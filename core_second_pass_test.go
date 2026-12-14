@@ -1,6 +1,7 @@
 package gogpu
 
 import (
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -242,11 +243,7 @@ func TestLostSurfaceIsRecreatedAndEscalates(t *testing.T) {
 	}
 }
 
-var errTestRecreate = errorString("test: surface rebuild failed")
-
-type errorString string
-
-func (e errorString) Error() string { return string(e) }
+var errTestRecreate = errors.New("test: surface rebuild failed")
 
 // failingWindowManager initializes but cannot create a window.
 type failingWindowManager struct {
