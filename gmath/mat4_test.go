@@ -310,3 +310,27 @@ func TestMatrixMultiplicationGeneral(t *testing.T) {
 		}
 	}
 }
+
+// WebGPU clips depth outside [0, 1]: the near plane must map to 0 and the
+// far plane to 1, not OpenGL's [-1, 1].
+func TestProjectionDepthRange(t *testing.T) {
+	const near, far = 0.1, 100
+	depth := func(m Mat4, z float32) float32 {
+		p := m.MulVec4(Vec4{X: 0, Y: 0, Z: z, W: 1})
+		return p.Z / p.W
+	}
+	for name, m := range map[string]Mat4{
+		"Perspective":  Perspective(float32(math.Pi/4), 16.0/9.0, near, far),
+		"Orthographic": Orthographic(-1, 1, -1, 1, near, far),
+	} {
+		if d := depth(m, -near); math.Abs(float64(d)) > 1e-5 {
+			t.Errorf("%s: depth at the near plane = %v, want 0", name, d)
+		}
+		if d := depth(m, -far); math.Abs(float64(d-1)) > 1e-4 {
+			t.Errorf("%s: depth at the far plane = %v, want 1", name, d)
+		}
+		if d := depth(m, -0.15); d < 0 || d > 1 {
+			t.Errorf("%s: depth just past the near plane = %v, clipped", name, d)
+		}
+	}
+}
