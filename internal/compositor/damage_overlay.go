@@ -84,6 +84,10 @@ type DamageDebugOverlay struct {
 	// Flashes are the active flashes being rendered (fade in progress).
 	Flashes []DamageFlash
 
+	// sustaining is set while Draw asked for another frame: that frame was
+	// requested by the overlay itself to animate the fade.
+	sustaining bool
+
 	// CustomRenderer for text-enhanced overlay (registered by gg).
 	// When non-nil, Draw delegates to this renderer instead of using the
 	// built-in flat-color pipeline.
@@ -133,6 +137,13 @@ func (o *DamageDebugOverlay) Name() string { return OverlayNameDamage }
 //  5. Return true if any flashes still active (self-sustaining loop).
 func (o *DamageDebugOverlay) Draw(ctx gpucontext.DebugOverlayContext) bool {
 	snapshots := o.collectSnapshots()
+	// The synthetic snapshot only says "something drew". On a frame the
+	// overlay requested to animate its fade, the application redraws because
+	// of the overlay; counting that as new damage would refresh the flash
+	// forever and keep the loop rendering continuously.
+	if o.sustaining && o.synthetic(snapshots) {
+		snapshots = nil
+	}
 	o.updateFlashes(snapshots)
 
 	if o.Mode.Log {
@@ -155,7 +166,14 @@ func (o *DamageDebugOverlay) Draw(ctx gpucontext.DebugOverlayContext) bool {
 		}
 	}
 
-	return len(o.Flashes) > 0
+	o.sustaining = len(o.Flashes) > 0
+	return o.sustaining
+}
+
+// synthetic reports whether snapshots is the synthetic "gogpu" snapshot made
+// for GPU work without registered damage sources.
+func (o *DamageDebugOverlay) synthetic(snapshots []gpucontext.DamageSourceSnapshot) bool {
+	return len(snapshots) > 0 && (o.DamageSources == nil || len(*o.DamageSources) == 0)
 }
 
 // collectSnapshots reads current damage state from all registered sources.

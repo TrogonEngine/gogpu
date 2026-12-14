@@ -171,6 +171,10 @@ type RenderTarget struct {
 	// stops when all overlays return false (Chromium pattern).
 	overlayNeedsRedraw bool
 
+	// overlaysDrawn is set when debug overlays drew into this frame, so it is
+	// presented whole.
+	overlaysDrawn bool
+
 	// hasGPUWork tracks whether any draw calls were issued this frame.
 	// When false after OnDraw, no swapchain acquire/present happened
 	// (lazy acquire pattern). Reset at frame boundary.
@@ -1061,10 +1065,12 @@ func (r *Renderer) pollSubmissions() {
 // Returns whether the surface was outdated and reconfigured and whether the
 // submitted frame was successfully presented.
 func (ws *RenderTarget) present() (reconfigured, presented bool) {
+	overlaysDrawn := ws.overlaysDrawn
+	ws.overlaysDrawn = false
 	if ws.currentSurfaceTexture == nil {
 		return false, false
 	}
-	finalDamage := compositor.UnionAllSources(ws.damageSources)
+	finalDamage := presentDamage(ws.damageSources, overlaysDrawn)
 	lockDisplay(ws.platWindow)
 	err := ws.surface.PresentWithDamage(ws.currentSurfaceTexture, finalDamage)
 	unlockDisplay(ws.platWindow)
@@ -1095,6 +1101,17 @@ func (ws *RenderTarget) present() (reconfigured, presented bool) {
 	}
 	slog.Error("PRESENT ERROR", "err", err)
 	return false, false
+}
+
+// presentDamage is the damage to present: the union of the damage sources,
+// or the whole surface (nil) when debug overlays drew this frame — they draw
+// outside the content damage, and presenting only that would leave them
+// stale on screen.
+func presentDamage(sources []*compositor.DamageSource, overlaysDrawn bool) []image.Rectangle {
+	if overlaysDrawn {
+		return nil
+	}
+	return compositor.UnionAllSources(sources)
 }
 
 // setTransactionPresent toggles Core Animation transaction-based present on
@@ -1498,6 +1515,7 @@ func (ws *RenderTarget) drawDebugOverlays() {
 	}
 
 	ws.overlayNeedsRedraw = false
+	ws.overlaysDrawn = true
 	for _, overlay := range ws.debugOverlays {
 		if overlay.Draw(ctx) {
 			ws.overlayNeedsRedraw = true
