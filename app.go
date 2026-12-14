@@ -65,6 +65,7 @@ type App struct {
 	onSurfaceLost      func(error)                        // surface-loss episode (P2-API-009)
 	onDeviceLost       func(error)                        // terminal device loss (P2-API-009)
 	onFileDrop         func(paths []string, x, y float64) // OS file drag-and-drop
+	onFocus            func(focused bool)                 // App.OnFocus; separate from the EventSource slot
 	hitTestCallback    gpucontext.HitTestCallback
 
 	// State
@@ -329,9 +330,10 @@ func (a *App) Title() string {
 
 // OnFocus registers a callback invoked when the window gains or loses focus.
 // The callback receives true when the window becomes focused, false when it loses focus.
+// It is independent of EventSource().OnFocus: registering one does not
+// replace the other.
 func (a *App) OnFocus(fn func(focused bool)) *App {
-	a.EventSource() // ensure eventSource is initialized
-	a.eventSource.OnFocus(fn)
+	a.onFocus = fn
 	return a
 }
 
@@ -862,13 +864,7 @@ func (a *App) applyPendingMenus() {
 			continue
 		}
 		for _, item := range items {
-			mgr.AddToSystemMenu(platform.SystemMenu(menu), []platform.MenuItem{{
-				Title:     item.Title,
-				Action:    item.Action,
-				Role:      platform.MenuRole(item.Role),
-				Disabled:  item.Disabled,
-				Separator: item.Separator,
-			}})
+			mgr.AddToSystemMenu(platform.SystemMenu(menu), convertMenuToPlatformItems([]MenuItem{item}))
 		}
 	}
 	a.pendingSystemMenuItems = nil
@@ -1071,7 +1067,11 @@ func (a *App) handleFocusEvent(event *platform.Event) {
 	if event.Focused {
 		if w := a.windowManager.getByPlatformID(event.WindowID); w != nil {
 			a.windowManager.setFocus(w.id)
+			a.focusIMEWindow(w.platWindow)
 		}
+	}
+	if a.onFocus != nil {
+		a.onFocus(event.Focused)
 	}
 	if a.eventSource != nil {
 		a.eventSource.dispatchFocus(event.Focused)
@@ -1300,7 +1300,6 @@ func (a *App) windowCloseEvent(event *platform.Event) {
 
 	if isPrimary {
 		a.primaryWindow = nil
-		a.detachIMEWindow()
 		a.platWindow = nil
 		if a.renderer != nil {
 			a.renderer.primary = nil
@@ -2184,7 +2183,7 @@ func (a *App) updateNativeMenu() {
 
 	// Add items from the main menu
 	if a.menu != nil {
-		allItems = append(allItems, a.convertMenuToPlatformItems(a.menu.Items)...)
+		allItems = append(allItems, convertMenuToPlatformItems(a.menu.Items)...)
 	}
 
 	// Add items from custom menus
@@ -2195,14 +2194,14 @@ func (a *App) updateNativeMenu() {
 		// To make it appear "next to File", it must be a MenuItem with a Submenu at the top level of NSMenu.
 		allItems = append(allItems, platform.MenuItem{
 			Title:   entry.menu.Title,
-			Submenu: a.convertMenuToPlatformItems(entry.menu.Items),
+			Submenu: convertMenuToPlatformItems(entry.menu.Items),
 		})
 	}
 
 	mgr.SetApplicationMenu(allItems)
 }
 
-func (a *App) convertMenuToPlatformItems(items []MenuItem) []platform.MenuItem {
+func convertMenuToPlatformItems(items []MenuItem) []platform.MenuItem {
 	res := make([]platform.MenuItem, len(items))
 	for i, it := range items {
 		res[i] = platform.MenuItem{
@@ -2213,7 +2212,7 @@ func (a *App) convertMenuToPlatformItems(items []MenuItem) []platform.MenuItem {
 			Role:      platform.MenuRole(it.Role),
 		}
 		if it.Submenu != nil {
-			res[i].Submenu = a.convertMenuToPlatformItems(it.Submenu.Items)
+			res[i].Submenu = convertMenuToPlatformItems(it.Submenu.Items)
 		}
 	}
 	return res
@@ -2502,6 +2501,8 @@ func gpucontextKeyToInputKey(key gpucontext.Key) input.Key {
 		return input.KeyScrollLock
 	case gpucontext.KeyNumLock:
 		return input.KeyNumLock
+	case gpucontext.KeyPrintScreen:
+		return input.KeyPrintScreen
 	case gpucontext.KeyPause:
 		return input.KeyPause
 	case gpucontext.KeyCancel:

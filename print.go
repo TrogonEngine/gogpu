@@ -132,8 +132,20 @@ func (a *App) Print(ctx context.Context, document PrintDocument, opts PrintOptio
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if opts.Parent == 0 && a.platWindow != nil {
-		opts.Parent = WindowID(a.platWindow.ID())
+	// Parent is a gogpu WindowID; the backend needs the native window's ID.
+	var parent platform.WindowID
+	switch {
+	case opts.Parent != 0:
+		var w *Window
+		if a.windowManager != nil {
+			w = a.windowManager.get(opts.Parent)
+		}
+		if w == nil {
+			return nil, fmt.Errorf("%w: unknown parent window %d", ErrInvalidPrintOptions, opts.Parent)
+		}
+		parent = w.platformID
+	case a.platWindow != nil:
+		parent = a.platWindow.ID()
 	}
 
 	// Copy all caller-owned slices/bytes before an asynchronous backend can
@@ -145,7 +157,7 @@ func (a *App) Print(ctx context.Context, document PrintDocument, opts PrintOptio
 			Data:     append([]byte(nil), document.Data...),
 		},
 		Options: platform.PrintOptions{
-			Parent: platform.WindowID(opts.Parent),
+			Parent: parent,
 			Title:  opts.Title,
 			Copies: opts.Copies,
 		},

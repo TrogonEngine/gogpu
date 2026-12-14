@@ -162,15 +162,35 @@ func (a *App) attachIMEWindow(window platform.PlatformWindow) {
 	}
 }
 
-// detachIMEWindow clears the IME target when its window closes. Calls that
-// already read the old target reach a destroyed window, which ignores them.
-func (a *App) detachIMEWindow() {
-	if a == nil {
+// focusIMEWindow moves the IME target to window when it gains focus, so text
+// input composes in the window the user is typing into. Refocusing the
+// current target does not replay the configuration.
+func (a *App) focusIMEWindow(window platform.PlatformWindow) {
+	if a == nil || window == nil {
 		return
 	}
 	a.imeMu.Lock()
-	a.imeTarget = nil
+	same := a.imeTarget == window
 	a.imeMu.Unlock()
+	if !same {
+		a.attachIMEWindow(window)
+	}
+}
+
+// detachIMEWindow clears the IME target when its window closes; another
+// window's target is left alone. Calls that already read the old target reach
+// a destroyed window, which ignores them.
+func (a *App) detachIMEWindow(window platform.PlatformWindow) bool {
+	if a == nil {
+		return false
+	}
+	a.imeMu.Lock()
+	defer a.imeMu.Unlock()
+	if a.imeTarget != window {
+		return false
+	}
+	a.imeTarget = nil
+	return true
 }
 
 var _ gpucontext.IMEController = (*App)(nil)
