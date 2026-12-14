@@ -46,6 +46,9 @@ method (*App) OnAnyWindowClosed(fn func(WindowID)) *App
 method (*App) OnClose(fn func()) *App
 method (*App) OnDeviceLost(fn func(err error)) *App
 method (*App) OnDragDrop(fn func(paths []string, x float64, y float64)) *App
+method (*App) OnDragEnter(fn func(paths []string, x float64, y float64)) *App
+method (*App) OnDragLeave(fn func()) *App
+method (*App) OnDragMove(fn func(x float64, y float64)) *App
 method (*App) OnDraw(fn func(*Context)) *App
 method (*App) OnFocus(fn func(focused bool)) *App
 method (*App) OnMemoryWarning(fn func()) *App

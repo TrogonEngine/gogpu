@@ -23,7 +23,7 @@ replace github.com/gogpu/gogpu => ../..
 
 // Use the TrogonEngine forks at these versions so workspace checkouts still take precedence.
 replace (
-	github.com/go-webgpu/goffi v0.6.8 => github.com/trogonengine/goffi v0.6.9-0.20261213003626-41d17de267ef
-	github.com/gogpu/naga v0.22.8 => github.com/trogonengine/shader v0.22.9-0.20261213003058-c7d3a4fd8451
-	github.com/gogpu/wgpu v0.35.6 => github.com/trogonengine/gpu v0.0.0-20261213142409-55cd78ebe38a
+	github.com/go-webgpu/goffi v0.6.8 => github.com/trogonengine/goffi v0.6.9-0.20261214042732-b20c249ebb35
+	github.com/gogpu/naga v0.22.8 => github.com/trogonengine/shader v0.22.9-0.20261214023147-7d50e350bfcd
+	github.com/gogpu/wgpu v0.35.6 => github.com/trogonengine/gpu v0.0.0-20261214042956-d54f58316b9b
 )
