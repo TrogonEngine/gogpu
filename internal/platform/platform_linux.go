@@ -245,6 +245,7 @@ func (p *x11Platform) CreateWindow(config Config) (PlatformWindow, error) {
 	}
 	x11Config := x11.Config{
 		Title:       config.Title,
+		AppID:       AppIDOrDefault(config.AppID),
 		Width:       config.Width,
 		Height:      config.Height,
 		Resizable:   config.Resizable,
@@ -1187,7 +1188,7 @@ func (p *waylandPlatform) initSingleConnection(config Config) error { //nolint:g
 
 	// Set window properties on C xdg_toplevel
 	libwl.SetTitle(config.Title)
-	libwl.SetAppID("gogpu")
+	libwl.SetAppID(AppIDOrDefault(config.AppID))
 
 	// Set size constraints if not resizable
 	if !config.Resizable {
