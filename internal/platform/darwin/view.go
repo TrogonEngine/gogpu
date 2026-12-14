@@ -380,7 +380,9 @@ func registerGoGPUViewKeyboardAndTextMethods(cls Class, textInput bool) {
 		// NSTextView's mouse tracking and contextual menu must not intercept
 		// pointer events already delivered by GoGPU's event pump.
 		mouseIMP := ffi.NewCallback(func(self, sel, event uintptr) uintptr { return 0 })
-		for _, name := range []string{"mouseDown:", "mouseDragged:", "mouseUp:", "rightMouseDown:", "rightMouseDragged:", "rightMouseUp:", "otherMouseDown:", "otherMouseDragged:", "otherMouseUp:"} {
+		// mouseEntered:/mouseExited: come from the pointer tracking area
+		// (AddPointerTrackingArea); the event pump reports them.
+		for _, name := range []string{"mouseDown:", "mouseDragged:", "mouseUp:", "rightMouseDown:", "rightMouseDragged:", "rightMouseUp:", "otherMouseDown:", "otherMouseDragged:", "otherMouseUp:", "mouseEntered:", "mouseExited:"} {
 			ClassAddMethod(cls, RegisterSelector(name), mouseIMP, "v@:@")
 		}
 		noCursorRects := ffi.NewCallback(func(self, sel uintptr) uintptr { return 0 })
@@ -519,6 +521,54 @@ func registerGoGPUViewUnmarkAndSubstringMethods(cls Class) {
 	})
 	ClassAddMethod(cls, RegisterSelector("attributedSubstringForProposedRange:actualRange:"),
 		attributedSubstringIMP, "@@:{_NSRange=QQ}^{_NSRange=QQ}")
+}
+
+// NSTrackingAreaOptions used by AddPointerTrackingArea.
+const (
+	nsTrackingMouseEnteredAndExited uint64 = 0x01
+	nsTrackingActiveInKeyWindow     uint64 = 0x20
+	nsTrackingInVisibleRect         uint64 = 0x200
+)
+
+// AddPointerTrackingArea adds to view an NSTrackingArea that covers its
+// visible rect and makes AppKit queue NSEventTypeMouseEntered and
+// NSEventTypeMouseExited events for it while the window is the key window,
+// the window in which mouse moves are reported (acceptsMouseMovedEvents).
+// The view owns the area; the returned ID identifies it in those events
+// (GetEventTrackingArea) and stays valid while the view lives.
+func AddPointerTrackingArea(view ID) ID {
+	if view.IsNil() {
+		return 0
+	}
+	cls := GetClass("NSTrackingArea")
+	if cls == 0 {
+		return 0
+	}
+	alloc := ID(cls).Send(RegisterSelector("alloc"))
+	if alloc.IsNil() {
+		return 0
+	}
+	// The rect is ignored with NSTrackingInVisibleRect, which also follows
+	// the view through resizes.
+	area := alloc.SendRectUintPtrPtr(RegisterSelector("initWithRect:options:owner:userInfo:"),
+		NSRect{},
+		nsTrackingMouseEnteredAndExited|nsTrackingActiveInKeyWindow|nsTrackingInVisibleRect,
+		view.Ptr(), 0)
+	if area.IsNil() {
+		return 0
+	}
+	view.SendPtr(RegisterSelector("addTrackingArea:"), area.Ptr())
+	area.Send(RegisterSelector("release"))
+	return area
+}
+
+// GetEventTrackingArea returns [NSEvent trackingArea]. Call it only for
+// mouse-entered and mouse-exited events: AppKit raises for other types.
+func GetEventTrackingArea(event ID) ID {
+	if event.IsNil() {
+		return 0
+	}
+	return event.Send(RegisterSelector("trackingArea"))
 }
 
 // RegisterForDraggedTypes registers file drop types on a view.

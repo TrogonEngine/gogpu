@@ -820,6 +820,76 @@ func (id ID) SendRectPtr(sel SEL, rect NSRect, arg uintptr) ID {
 	return ID(result)
 }
 
+// SendRectUintPtrPtr sends a message with an NSRect, an NSUInteger and two
+// pointer arguments. Used for -[NSTrackingArea initWithRect:options:owner:userInfo:].
+func (id ID) SendRectUintPtrPtr(sel SEL, rect NSRect, arg0 uint64, arg1, arg2 uintptr) ID {
+	if id == 0 || sel == 0 {
+		return 0
+	}
+
+	if err := initRuntime(); err != nil {
+		return 0
+	}
+
+	argTypes := []*types.TypeDescriptor{
+		types.PointerTypeDescriptor, // self
+		types.PointerTypeDescriptor, // _cmd
+		nsRectType,                  // rect
+		types.UInt64TypeDescriptor,  // arg0
+		types.PointerTypeDescriptor, // arg1
+		types.PointerTypeDescriptor, // arg2
+	}
+
+	cif := &types.CallInterface{}
+	err := ffi.PrepareCallInterface(
+		cif,
+		types.DefaultCall,
+		types.PointerTypeDescriptor,
+		argTypes,
+	)
+	if err != nil {
+		return 0
+	}
+
+	argBox := &struct {
+		self uintptr
+		sel  uintptr
+		rect NSRect
+		arg0 uint64
+		arg1 uintptr
+		arg2 uintptr
+	}{
+		self: uintptr(id),
+		sel:  uintptr(sel),
+		rect: rect,
+		arg0: arg0,
+		arg1: arg1,
+		arg2: arg2,
+	}
+
+	argPtrs := []unsafe.Pointer{
+		unsafe.Pointer(&argBox.self),
+		unsafe.Pointer(&argBox.sel),
+		unsafe.Pointer(&argBox.rect),
+		unsafe.Pointer(&argBox.arg0),
+		unsafe.Pointer(&argBox.arg1),
+		unsafe.Pointer(&argBox.arg2),
+	}
+
+	var result uintptr
+	_, err = ffi.CallFunction(
+		cif,
+		objcRT.objcMsgSend,
+		unsafe.Pointer(&result),
+		argPtrs,
+	)
+	if err != nil {
+		return 0
+	}
+
+	return ID(result)
+}
+
 // ConvertPointFromView calls -[NSView convertPoint:fromView:].
 // Pass fromView=0 (nil) to convert from window coordinates into the receiver.
 func (id ID) ConvertPointFromView(point NSPoint, fromView ID) NSPoint {
