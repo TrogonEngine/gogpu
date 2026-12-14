@@ -274,6 +274,10 @@ func (a *App) OnUpdate(fn func(float64)) *App {
 // OnResize sets the callback for window resize events.
 // If the primary window has been created (after Run starts), its resize
 // callback is also updated to stay in sync.
+//
+// A minimized window reports 0x0 on Windows and X11, and its size again when
+// restored: guard any division by width or height (aspect ratios,
+// projection matrices).
 func (a *App) OnResize(fn func(width, height int)) *App {
 	a.onResize = fn
 	if a.primaryWindow != nil {
