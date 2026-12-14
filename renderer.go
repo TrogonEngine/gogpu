@@ -297,6 +297,9 @@ type Renderer struct {
 	trianglePipeline       *wgpu.RenderPipeline
 	trianglePipelineLayout *wgpu.PipelineLayout
 	triangleShader         *wgpu.ShaderModule
+	// trianglePipelineErr remembers a failed init so it is not retried
+	// every frame.
+	trianglePipelineErr error
 
 	// Textured quad pipeline resources (shared across all windows)
 	texQuadPipeline       *wgpu.RenderPipeline
@@ -306,6 +309,9 @@ type Renderer struct {
 	texQuadPipelineLayout *wgpu.PipelineLayout
 	texQuadUniformData    []byte
 	texQuadPipelineInited bool
+	// texQuadPipelineErr remembers a failed init so it is not retried every
+	// frame.
+	texQuadPipelineErr error
 
 	// Dedicated composition blit pipeline (ADR-067).
 	// Owns blit + composite pipelines, shader, layouts, sampler, uniform buffer.
@@ -1725,12 +1731,40 @@ func (r *Renderer) Backend() string {
 	return r.backendName
 }
 
-// initTrianglePipeline creates the built-in triangle render pipeline.
+// initTrianglePipeline creates the built-in triangle render pipeline. A
+// failure releases what was created and is returned again by later calls.
 func (r *Renderer) initTrianglePipeline() error {
 	if r.trianglePipeline != nil {
 		return nil // Already initialized
 	}
+	if r.trianglePipelineErr != nil {
+		return r.trianglePipelineErr
+	}
+	if err := r.createTrianglePipeline(); err != nil {
+		r.releaseTrianglePipeline()
+		r.trianglePipelineErr = err
+		return err
+	}
+	return nil
+}
 
+// releaseTrianglePipeline releases the built-in triangle pipeline resources.
+func (r *Renderer) releaseTrianglePipeline() {
+	if r.trianglePipeline != nil {
+		r.trianglePipeline.Release()
+		r.trianglePipeline = nil
+	}
+	if r.trianglePipelineLayout != nil {
+		r.trianglePipelineLayout.Release()
+		r.trianglePipelineLayout = nil
+	}
+	if r.triangleShader != nil {
+		r.triangleShader.Release()
+		r.triangleShader = nil
+	}
+}
+
+func (r *Renderer) createTrianglePipeline() error {
 	var err error
 
 	// Create shader module
@@ -1838,12 +1872,57 @@ func (r *Renderer) DrawTriangle(clearR, clearG, clearB, clearA float64) error {
 }
 
 // initTexturedQuadPipeline creates the GPU resources for textured quad rendering.
-// This is called lazily on the first DrawTexture call.
+// This is called lazily on the first DrawTexture call. A failure releases
+// what was created and is returned again by later calls.
 func (r *Renderer) initTexturedQuadPipeline() error {
 	if r.texQuadPipelineInited {
 		return nil
 	}
+	if r.texQuadPipelineErr != nil {
+		return r.texQuadPipelineErr
+	}
+	if err := r.createTexturedQuadPipeline(); err != nil {
+		r.releaseTexturedQuadPipeline()
+		r.texQuadPipelineErr = err
+		return err
+	}
+	// Reuse the CPU-side payload while Queue.WriteBuffer copies it into the
+	// backend's staging/direct-write path. The GPU-visible data is still kept
+	// in per-draw dynamic slots above, so this scratch buffer is safe to reuse
+	// between calls on the render thread.
+	r.texQuadUniformData = make([]byte, texQuadUniformSize)
+	r.texQuadPipelineInited = true
+	return nil
+}
 
+// releaseTexturedQuadPipeline releases the textured quad pipeline resources.
+func (r *Renderer) releaseTexturedQuadPipeline() {
+	if r.texQuadPipeline != nil {
+		r.texQuadPipeline.Release()
+		r.texQuadPipeline = nil
+	}
+	if r.texQuadPipelineLayout != nil {
+		r.texQuadPipelineLayout.Release()
+		r.texQuadPipelineLayout = nil
+	}
+	if r.texQuadTextureLayout != nil {
+		r.texQuadTextureLayout.Release()
+		r.texQuadTextureLayout = nil
+	}
+	if r.texQuadUniformLayout != nil {
+		r.texQuadUniformLayout.Release()
+		r.texQuadUniformLayout = nil
+	}
+	if r.texQuadShader != nil {
+		r.texQuadShader.Release()
+		r.texQuadShader = nil
+	}
+	r.texQuadUniformData = nil
+	r.texQuadPipelineInited = false
+}
+
+//nolint:funlen // pipeline init is inherently sequential setup code
+func (r *Renderer) createTexturedQuadPipeline() error {
 	var err error
 
 	// Create shader module
@@ -1947,13 +2026,6 @@ func (r *Renderer) initTexturedQuadPipeline() error {
 	if err != nil {
 		return fmt.Errorf("gogpu: failed to create render pipeline: %w", err)
 	}
-
-	// Reuse the CPU-side payload while Queue.WriteBuffer copies it into the
-	// backend's staging/direct-write path. The GPU-visible data is still kept
-	// in per-draw dynamic slots above, so this scratch buffer is safe to reuse
-	// between calls on the render thread.
-	r.texQuadUniformData = make([]byte, texQuadUniformSize)
-	r.texQuadPipelineInited = true
 	return nil
 }
 
@@ -2363,40 +2435,8 @@ func (r *Renderer) Destroy() {
 
 	r.destroyBlitPipeline()
 
-	// Release textured quad pipeline resources (reverse order)
-	if r.texQuadPipelineLayout != nil {
-		r.texQuadPipelineLayout.Release()
-		r.texQuadPipelineLayout = nil
-	}
-	if r.texQuadTextureLayout != nil {
-		r.texQuadTextureLayout.Release()
-		r.texQuadTextureLayout = nil
-	}
-	if r.texQuadUniformLayout != nil {
-		r.texQuadUniformLayout.Release()
-		r.texQuadUniformLayout = nil
-	}
-	r.texQuadUniformData = nil
-	if r.texQuadShader != nil {
-		r.texQuadShader.Release()
-		r.texQuadShader = nil
-	}
-	if r.texQuadPipeline != nil {
-		r.texQuadPipeline.Release()
-		r.texQuadPipeline = nil
-	}
-	if r.triangleShader != nil {
-		r.triangleShader.Release()
-		r.triangleShader = nil
-	}
-	if r.trianglePipeline != nil {
-		r.trianglePipeline.Release()
-		r.trianglePipeline = nil
-	}
-	if r.trianglePipelineLayout != nil {
-		r.trianglePipelineLayout.Release()
-		r.trianglePipelineLayout = nil
-	}
+	r.releaseTexturedQuadPipeline()
+	r.releaseTrianglePipeline()
 
 	// Destroy shared GPU resources in reverse order of creation
 	if r.device != nil {

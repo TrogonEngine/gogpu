@@ -104,6 +104,10 @@ type FPSDebugOverlay struct {
 	// Shared GPU pipeline resources -- lazy init on first Draw.
 	*OverlayPipeline
 
+	// pipelineErr remembers a failed pipeline init; the overlay then stops
+	// drawing instead of retrying every frame.
+	pipelineErr error
+
 	// Device is the GPU device for pipeline creation and uniform writes.
 	Device *wgpu.Device
 
@@ -201,13 +205,8 @@ func (o *FPSDebugOverlay) logFPS(now time.Time, frameNumber uint64) {
 // renderBar draws the FPS bar (background + colored bar) in the top-right
 // corner of the surface via instanced draw (2 instances, 1 draw call).
 func (o *FPSDebugOverlay) renderBar(ctx gpucontext.DebugOverlayContext) {
-	if o.OverlayPipeline == nil || !o.Inited {
-		p, err := InitOverlayPipeline(o.Device, o.SurfaceFormat, "FPS", OverlayShaderSource)
-		if err != nil {
-			slog.Error("gogpu: fps overlay pipeline init failed", "err", err)
-			return
-		}
-		o.OverlayPipeline = p
+	if !ensureOverlayPipeline(&o.OverlayPipeline, &o.pipelineErr, o.Device, o.SurfaceFormat, "FPS") {
+		return
 	}
 
 	stats := o.computeStats()
