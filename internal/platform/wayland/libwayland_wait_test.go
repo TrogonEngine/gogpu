@@ -132,3 +132,38 @@ func TestWaitForReadableWakePipeCancelsRead(t *testing.T) {
 		t.Errorf("reads = %d, cancels = %d, want 0/1", conn.reads, conn.cancels)
 	}
 }
+
+// orderConn records the read-protocol calls of every connection in one log.
+type orderConn struct {
+	name string
+	log  *[]string
+	fd   int
+}
+
+func (c *orderConn) GetDisplayFD() int { return c.fd }
+func (c *orderConn) PrepareRead() bool { *c.log = append(*c.log, c.name+" prepare"); return true }
+func (c *orderConn) FlushConn() error  { *c.log = append(*c.log, c.name+" flush"); return nil }
+func (c *orderConn) ReadEvents()       { *c.log = append(*c.log, c.name+" read") }
+func (c *orderConn) CancelRead()       { *c.log = append(*c.log, c.name+" cancel") }
+
+// Flushing takes the display lock, so it must happen before any read intent
+// is held: a render thread holding that lock may be waiting for our intent.
+func TestWaitForReadableFlushesBeforeTakingIntent(t *testing.T) {
+	readA, writeA := pipeReadEnd(t)
+	readB, _ := pipeReadEnd(t)
+	var log []string
+	conns := []EventConn{&orderConn{"a", &log, readA}, &orderConn{"b", &log, readB}}
+	_, _ = unix.Write(writeA, []byte{1})
+
+	WaitForReadable(conns, nil)
+
+	want := []string{"a flush", "b flush", "a prepare", "b prepare", "a read", "b cancel"}
+	if len(log) != len(want) {
+		t.Fatalf("calls = %v, want %v", log, want)
+	}
+	for i := range want {
+		if log[i] != want[i] {
+			t.Fatalf("calls = %v, want %v", log, want)
+		}
+	}
+}

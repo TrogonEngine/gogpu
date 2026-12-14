@@ -28,11 +28,8 @@ package wayland
 // URI parsing reuses x11/xdnd.go parseURIList via ParseURIList (exported wrapper).
 
 import (
-	"bytes"
-	"io"
 	"log/slog"
 	"net/url"
-	"os"
 	"runtime"
 	"strings"
 	"syscall"
@@ -89,7 +86,12 @@ func dataDeviceEnterCb(data, device, serial, surface, xFixed, yFixed, id uintptr
 	x := float64(int32(xFixed)) / 256.0
 	y := float64(int32(yFixed)) / 256.0
 
+	h.clipboardMu.Lock()
+	offered := h.takeOfferMIMEs(id)
+	h.clipboardMu.Unlock()
+
 	h.dndMu.Lock()
+	h.dndHasURIList = offered.uriList
 
 	// Destroy any leftover DnD offer from a previous session.
 	if h.dndOffer != 0 && h.dndOffer != id {
@@ -103,8 +105,6 @@ func dataDeviceEnterCb(data, device, serial, surface, xFixed, yFixed, id uintptr
 	h.dndX = x
 	h.dndY = y
 
-	// Check if this offer advertised text/uri-list (set by dataOfferOfferCb
-	// which fires between data_device.data_offer and data_device.enter).
 	hasURIList := h.dndHasURIList
 	cb := h.dndCallbacks
 	h.dndMu.Unlock()
@@ -207,8 +207,7 @@ func dataDeviceDropCb(data, device uintptr) {
 	syscall.Close(writeFD)
 
 	// Read URI list from pipe with timeout.
-	uriData, err := readDnDPipe(readFD, 5*time.Second)
-	syscall.Close(readFD)
+	uriData, err := readPipeWithTimeout(readFD, 5*time.Second) // closes readFD
 	if err != nil {
 		slog.Warn("wayland DnD: pipe read failed", "err", err)
 	}
@@ -311,33 +310,4 @@ func ParseURIList(data string) []string {
 		paths = append(paths, path)
 	}
 	return paths
-}
-
-// readDnDPipe reads all data from a file descriptor until EOF or timeout.
-// Uses a goroutine with a timer. Same pattern as clipboard readPipeWithTimeout
-// but with a descriptive name for DnD context.
-func readDnDPipe(fd int, timeout time.Duration) ([]byte, error) {
-	f := os.NewFile(uintptr(fd), "dnd-receive")
-	if f == nil {
-		return nil, nil
-	}
-
-	type result struct {
-		data []byte
-		err  error
-	}
-	done := make(chan result, 1)
-	go func() {
-		var buf bytes.Buffer
-		_, err := io.Copy(&buf, f)
-		done <- result{buf.Bytes(), err}
-	}()
-
-	select {
-	case r := <-done:
-		return r.data, r.err
-	case <-time.After(timeout):
-		f.Close()
-		return nil, nil
-	}
 }
