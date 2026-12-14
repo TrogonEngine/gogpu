@@ -2104,14 +2104,26 @@ func (p *windowsPlatform) handleDropFiles(w *win32Window, wParam uintptr) {
 	procDragFinish.Call(hDrop)
 
 	if len(paths) > 0 {
+		// DragQueryPoint reports physical pixels; drag events are logical,
+		// like pointer events.
+		x, y := w.physicalToLogical(float64(pt.x), float64(pt.y))
 		p.queueEvent(Event{
 			WindowID:  w.id,
 			Type:      EventDragDrop,
 			DragPaths: paths,
-			DragX:     float64(pt.x),
-			DragY:     float64(pt.y),
+			DragX:     x,
+			DragY:     y,
 		})
 	}
+}
+
+// physicalToLogical converts client-area physical pixels to logical DIP, the
+// units of pointer and drag events.
+func (w *win32Window) physicalToLogical(x, y float64) (float64, float64) {
+	if scale := w.scaleFactor(); scale > 1.0 {
+		return x / scale, y / scale
+	}
+	return x, y
 }
 
 // extractMousePos extracts mouse position from lParam.
@@ -2665,11 +2677,7 @@ func (w *win32Window) createPointerEvent(
 	// Convert physical pixels -> logical (DIP) coordinates.
 	// With DPI awareness, WM_MOUSEMOVE reports physical pixels, but UI layout
 	// uses logical coordinates (App.Size() returns LogicalSize).
-	scale := w.scaleFactor()
-	if scale > 1.0 {
-		x /= scale
-		y /= scale
-	}
+	x, y = w.physicalToLogical(x, y)
 
 	// For button down/up, set pressure based on button state
 	var pressure float32

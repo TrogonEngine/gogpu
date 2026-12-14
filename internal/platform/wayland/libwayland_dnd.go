@@ -51,6 +51,8 @@ const dndActionCopy = 1
 // Set by the platform layer (platform_linux.go) during Wayland init.
 // The surface argument in OnDragEnter allows routing to the correct window
 // when multiple windows share the same wl_data_device (it is per-seat).
+// x and y are surface-local logical coordinates, as wl_data_device reports
+// them, the units of pointer events.
 type DnDCallbacks struct {
 	// OnDragEnter is called when files enter a surface.
 	// surface is the wl_surface* proxy that the drag entered.

@@ -256,3 +256,27 @@ func TestXdndEnterReportsTheFirstPosition(t *testing.T) {
 		t.Errorf("XdndLeave before any position reported %+v, want nothing", got)
 	}
 }
+
+// TestXdndPositionIsLogical: drag positions are in logical DIP, like
+// pointer events, not the physical pixels X11 reports.
+func TestXdndPositionIsLogical(t *testing.T) {
+	f := &fakeXdndConn{
+		translateX: 200, translateY: 100,
+		events:   []Event{&SelectionNotifyEvent{Requestor: testXdndTarget, Selection: 107, Property: 107}},
+		propData: []byte("file:///a\r\n"),
+	}
+	p, _ := newXdndTestPlatform(f)
+	p.scaleFactor = 2
+
+	p.xdndEnter(p.xdnd.TextURIList)
+	if got := p.xdndPosition(0, 0); got.Type != EventTypeDragEnter || got.DragX != 100 || got.DragY != 50 {
+		t.Errorf("enter = %+v, want a drag enter at (100, 50)", got)
+	}
+	f.translateX, f.translateY = 300, 150
+	if got := p.xdndPosition(0, 0); got.Type != EventTypeDragMove || got.DragX != 150 || got.DragY != 75 {
+		t.Errorf("move = %+v, want a drag move at (150, 75)", got)
+	}
+	if got := p.xdndDrop(); got.Type != EventTypeDragDrop || got.DragX != 150 || got.DragY != 75 {
+		t.Errorf("drop = %+v, want a drag drop at (150, 75)", got)
+	}
+}

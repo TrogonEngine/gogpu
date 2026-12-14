@@ -79,8 +79,8 @@ type xdndState struct {
 	sourceWindow ResourceID // source window that initiated the drag
 	version      uint32     // XDND protocol version of source
 	hasURIList   bool       // source supports text/uri-list
-	lastX        float64    // last position (physical pixels)
-	lastY        float64    // last position (physical pixels)
+	lastX        float64    // last position (window-local, logical DIP)
+	lastY        float64    // last position (window-local, logical DIP)
 	dropPending  bool       // waiting for SelectionNotify after XdndDrop
 	entered      bool       // the App was sent EventTypeDragEnter for this drag
 }
@@ -219,21 +219,7 @@ func (p *Platform) handleXdndEnter(w *x11Window, data [5]uint32) PlatformEvent {
 // data[0] = source window, data[2] = position (x<<16 | y),
 // data[3] = timestamp, data[4] = action atom.
 func (p *Platform) handleXdndPosition(w *x11Window, data [5]uint32) PlatformEvent {
-	x := float64(data[2] >> 16)
-	y := float64(data[2] & 0xFFFF)
-
-	// Convert root coordinates to window-local using TranslateCoordinates.
-	// GetGeometry returns parent-relative coords which are wrong for reparented
-	// windows (all WM-managed). Qt6 uses xcb_translate_coordinates (qxcbdrag.cpp:282).
-	if w.window != 0 {
-		_, dstX, dstY, err := p.xdndIO().TranslateCoordinates(
-			p.xdndIO().RootWindow(), w.window, int16(data[2]>>16), int16(data[2]&0xFFFF))
-		if err == nil {
-			x = float64(dstX)
-			y = float64(dstY)
-		}
-	}
-
+	x, y := p.xdndWindowPosition(w, data[2])
 	w.xdndState.lastX = x
 	w.xdndState.lastY = y
 
@@ -258,6 +244,26 @@ func (p *Platform) handleXdndPosition(w *x11Window, data [5]uint32) PlatformEven
 		DragX: x,
 		DragY: y,
 	}
+}
+
+// xdndWindowPosition converts an XdndPosition's packed root position
+// (x<<16 | y, physical pixels) to window-local logical DIP, the units of
+// pointer events.
+func (p *Platform) xdndWindowPosition(w *x11Window, packed uint32) (float64, float64) {
+	rootX, rootY := int16(packed>>16), int16(packed&0xFFFF)
+	x, y := float64(rootX), float64(rootY)
+
+	// Convert root coordinates to window-local using TranslateCoordinates.
+	// GetGeometry returns parent-relative coords which are wrong for reparented
+	// windows (all WM-managed). Qt6 uses xcb_translate_coordinates (qxcbdrag.cpp:282).
+	if w.window != 0 {
+		_, dstX, dstY, err := p.xdndIO().TranslateCoordinates(p.xdndIO().RootWindow(), w.window, rootX, rootY)
+		if err == nil {
+			x = float64(dstX)
+			y = float64(dstY)
+		}
+	}
+	return p.physicalToLogical(x, y)
 }
 
 // handleXdndDrop processes the XdndDrop message.
@@ -354,17 +360,7 @@ func (p *Platform) waitForXdndSelectionNotify(w *x11Window) PlatformEvent {
 			if p.xdnd != nil && e.Type == p.xdnd.Position {
 				// Update position only — do NOT send XdndStatus after drop
 				// (spec does not allow target to answer positions post-drop).
-				data := e.Data32()
-				x := float64(data[2] >> 16)
-				y := float64(data[2] & 0xFFFF)
-				if w.window != 0 {
-					_, dstX, dstY, err := p.xdndIO().TranslateCoordinates(
-						p.xdndIO().RootWindow(), w.window, int16(data[2]>>16), int16(data[2]&0xFFFF))
-					if err == nil {
-						x = float64(dstX)
-						y = float64(dstY)
-					}
-				}
+				x, y := p.xdndWindowPosition(w, e.Data32()[2])
 				w.xdndState.lastX = x
 				w.xdndState.lastY = y
 			}

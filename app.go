@@ -303,8 +303,9 @@ func (a *App) OnAnyWindowClosed(fn func(WindowID)) *App {
 
 // OnDragDrop sets the callback for OS file drag-and-drop events.
 // When files are dragged from the OS file manager and dropped on the window,
-// this callback is invoked with the list of file paths and the drop position
-// in physical pixels. Supported on Windows (WM_DROPFILES), macOS
+// this callback is invoked with the list of file paths and the drop position,
+// window-local in logical (DIP) units on every platform, the units of pointer
+// events and App.Size(). Supported on Windows (WM_DROPFILES), macOS
 // (NSDraggingDestination), X11 (XDND v5), and Wayland (wl_data_device).
 func (a *App) OnDragDrop(fn func(paths []string, x, y float64)) *App {
 	a.onFileDrop = fn
@@ -314,9 +315,9 @@ func (a *App) OnDragDrop(fn func(paths []string, x, y float64)) *App {
 // OnDragEnter sets the callback for an OS file drag entering the window,
 // before anything is dropped. Together with OnDragMove and OnDragLeave it lets
 // an application show where a drop would land — a highlighted folder, a
-// forbidden zone — while the user is still dragging. x and y are in the same
-// units as OnDragDrop's. paths may be empty: Wayland only hands the paths
-// over on the drop itself.
+// forbidden zone — while the user is still dragging. x and y are window-local
+// logical (DIP) units, like OnDragDrop's and pointer events'. paths may be
+// empty: X11 and Wayland only hand the paths over on the drop itself.
 //
 // Supported where the platform reports the drag in progress: macOS
 // (draggingEntered:), X11 (XdndEnter/XdndPosition) and Wayland
@@ -329,8 +330,8 @@ func (a *App) OnDragEnter(fn func(paths []string, x, y float64)) *App {
 
 // OnDragMove sets the callback for an OS file drag moving over the window.
 // It fires after OnDragEnter, as often as the platform reports motion, with x
-// and y in the same units as OnDragDrop's. See OnDragEnter for platform
-// support.
+// and y window-local in logical (DIP) units, like OnDragDrop's. See
+// OnDragEnter for platform support.
 func (a *App) OnDragMove(fn func(x, y float64)) *App {
 	a.onDragMove = fn
 	return a
