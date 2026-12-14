@@ -3,10 +3,13 @@
 package platform
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"reflect"
 	"testing"
+	"unsafe"
 )
 
 func TestShowWindowsPrintDialogCopiesRangesAndReleasesDialogMemory(t *testing.T) {
@@ -85,6 +88,7 @@ func TestShowWindowsPrintDialogCancelReleasesHDCAndMemory(t *testing.T) {
 func TestSpoolWindowsDocumentUsesGDIPassthroughAndCleansUp(t *testing.T) {
 	var callsSeen []string
 	var chunkSizes []int
+	var spooled []byte
 	calls := windowsPrintSyscalls{
 		startDoc: func(_ uintptr, info *printDocInfo) int32 {
 			callsSeen = append(callsSeen, "start-doc")
@@ -102,7 +106,13 @@ func TestSpoolWindowsDocumentUsesGDIPassthroughAndCleansUp(t *testing.T) {
 			if input == 0 {
 				t.Fatal("PASSTHROUGH input pointer is nil")
 			}
-			chunkSizes = append(chunkSizes, int(count))
+			in := unsafe.Slice((*byte)(unsafe.Pointer(input)), count) //nolint:govet // pinned for the call
+			n := int(binary.LittleEndian.Uint16(in))
+			if n+2 != int(count) {
+				t.Fatalf("PASSTHROUGH length prefix = %d, input count = %d", n, count)
+			}
+			chunkSizes = append(chunkSizes, n)
+			spooled = append(spooled, in[2:]...)
 			return int32(count)
 		},
 		endPage:  func(uintptr) int32 { callsSeen = append(callsSeen, "end-page"); return 1 },
@@ -127,6 +137,9 @@ func TestSpoolWindowsDocumentUsesGDIPassthroughAndCleansUp(t *testing.T) {
 	}
 	if got != len(want) {
 		t.Fatalf("spooled byte count = %d, want %d", got, len(want))
+	}
+	if !bytes.Equal(spooled, want) {
+		t.Fatal("spooled bytes differ from the document")
 	}
 }
 

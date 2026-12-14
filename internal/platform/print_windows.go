@@ -28,8 +28,11 @@ const (
 	pdReturnDC                   = 0x00000100
 	pdUseDevModeCopiesAndCollate = 0x00040000
 	// PRINTDLGEX result actions.
+	// PRINTDLGEX result actions (PD_RESULT_CANCEL, PD_RESULT_PRINT).
+	// PD_RESULT_APPLY (2) is reported as unexpected: the dialog was closed
+	// with Apply, which does not print.
+	pdResultCancel = 0
 	pdResultPrint  = 1
-	pdResultCancel = 2
 
 	// START_PAGE_GENERAL selects the General tab in the PRINTDLGEXW property
 	// sheet. Zero means the first driver-defined page and is not deterministic
@@ -44,9 +47,10 @@ const (
 	// not parsed by this package, so expose the full practical dialog range.
 	printDialogMaxPage = math.MaxUint32
 
-	// Keep individual Escape calls below the size accepted by older printer
-	// drivers.  The document itself may be arbitrarily larger.
-	printEscapeChunkSize = 64 * 1024
+	// PASSTHROUGH input starts with a WORD byte count, so one Escape call
+	// carries at most 65535 data bytes.  The document itself may be
+	// arbitrarily larger.
+	printEscapeChunkSize = math.MaxUint16
 )
 
 // printDlgEx mirrors PRINTDLGEXW.  Pointer-sized fields are represented as
@@ -470,6 +474,7 @@ func spoolWindowsDocument(ctx context.Context, request PrintRequest, hdc uintptr
 	}
 
 	data := request.Document.Data
+	var buf []byte
 	for offset := 0; offset < len(data); {
 		if ctx.Err() != nil || job.isCanceled() {
 			calls.abortDoc(hdc)
@@ -483,11 +488,12 @@ func spoolWindowsDocument(ctx context.Context, request PrintRequest, hdc uintptr
 		if len(chunk) == 0 {
 			break
 		}
+		buf = passthroughBuffer(buf, chunk)
 		// calls.escape is a func value, so the uintptr argument does not keep the
-		// chunk alive or in place (P1-FFI-001): pin it for the call.
+		// buffer alive or in place (P1-FFI-001): pin it for the call.
 		var pinner runtime.Pinner
-		pinner.Pin(&chunk[0])
-		ok := calls.escape(hdc, passthroughEscape, uint32(len(chunk)), uintptr(unsafe.Pointer(&chunk[0])), 0) > 0
+		pinner.Pin(&buf[0])
+		ok := calls.escape(hdc, passthroughEscape, uint32(len(buf)), uintptr(unsafe.Pointer(&buf[0])), 0) > 0
 		pinner.Unpin()
 		if !ok {
 			calls.abortDoc(hdc)
@@ -523,3 +529,11 @@ var _ PrintManager = (*windowsPlatform)(nil)
 // and printer drivers are process-global; overlapping modal dialogs otherwise
 // race the default printer selection and make cancellation nondeterministic.
 var windowsPrintMu sync.Mutex
+
+// passthroughBuffer lays out a PASSTHROUGH escape input in buf: a
+// little-endian WORD holding len(chunk), then the chunk. len(chunk) must not
+// exceed printEscapeChunkSize.
+func passthroughBuffer(buf, chunk []byte) []byte {
+	buf = append(buf[:0], byte(len(chunk)), byte(len(chunk)>>8))
+	return append(buf, chunk...)
+}
