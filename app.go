@@ -1024,32 +1024,7 @@ func (a *App) processEventsMultiThread() {
 	// RequestResize is an atomic coalesced store so rapid live-resize events
 	// (macOS) collapse to one configure() call per render frame.
 	if lastResize != nil && a.platWindow != nil && !a.platWindow.InSizeMove() {
-		// Queue PHYSICAL size for render thread (GPU surface reconfiguration)
-		physW, physH := lastResize.PhysicalWidth, lastResize.PhysicalHeight
-		if w, h, ok := physicalSizeUint32(physW, physH); ok {
-			a.renderLoop.RequestResize(w, h)
-		}
-
-		// Call user callback with LOGICAL size (what user expects for layout).
-		// App.OnResize keeps the primary window's callback in step, so the
-		// window's own is the one to call: PrimaryWindow().SetOnResize may
-		// have replaced it.
-		onResize := a.onResize
-		if a.primaryWindow != nil {
-			onResize = a.primaryWindow.onResize
-		}
-		if onResize != nil {
-			onResize(lastResize.Width, lastResize.Height)
-		}
-
-		// The EventSource contract carries the same callback; subscribers only
-		// saw it if the adapter was dispatched here (P2-EVENT-007).
-		if a.eventSource != nil {
-			a.eventSource.dispatchResize(lastResize.Width, lastResize.Height)
-		}
-
-		// Resize requires a render to reconfigure swapchain and repaint.
-		a.RequestRedraw()
+		a.applyPrimaryResize(lastResize)
 	}
 
 	// Handle secondary window resize events.
@@ -1061,6 +1036,37 @@ func (a *App) processEventsMultiThread() {
 	if a.eventSource != nil {
 		a.eventSource.dispatchEndFrame()
 	}
+}
+
+// applyPrimaryResize queues the primary window's new physical size for the
+// render thread and reports the logical size to the resize callbacks.
+func (a *App) applyPrimaryResize(lastResize *platform.Event) {
+	// Queue PHYSICAL size for render thread (GPU surface reconfiguration)
+	physW, physH := lastResize.PhysicalWidth, lastResize.PhysicalHeight
+	if w, h, ok := physicalSizeUint32(physW, physH); ok {
+		a.renderLoop.RequestResize(w, h)
+	}
+
+	// Call user callback with LOGICAL size (what user expects for layout).
+	// App.OnResize keeps the primary window's callback in step, so the
+	// window's own is the one to call: PrimaryWindow().SetOnResize may
+	// have replaced it.
+	onResize := a.onResize
+	if a.primaryWindow != nil {
+		onResize = a.primaryWindow.onResize
+	}
+	if onResize != nil {
+		onResize(lastResize.Width, lastResize.Height)
+	}
+
+	// The EventSource contract carries the same callback; subscribers only
+	// saw it if the adapter was dispatched here (P2-EVENT-007).
+	if a.eventSource != nil {
+		a.eventSource.dispatchResize(lastResize.Width, lastResize.Height)
+	}
+
+	// Resize requires a render to reconfigure swapchain and repaint.
+	a.RequestRedraw()
 }
 
 // handleSecondaryResize resizes a secondary window's surface on the render thread.
