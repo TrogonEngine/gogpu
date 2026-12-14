@@ -666,21 +666,40 @@ func (a *App) runFrame() {
 	// OnDraw: CONTINUOUS = every VSync (games), otherwise only when dirty.
 	// ANIMATING mode: onUpdate runs every tick, OnDraw only on RequestRedraw.
 	// Lazy acquire inside: if OnDraw doesn't draw, no swapchain acquire.
-	if (continuousRender || invalidated) && a.frameCallbackReady() {
-		a.renderFrameMultiThread()
+	if continuousRender || invalidated {
+		if a.frameCallbackReady() {
+			a.renderFrameMultiThread()
+		} else if invalidated {
+			// The frame gate timed out (hidden Wayland window): keep the
+			// redraw pending for when the compositor wants frames again.
+			a.invalidator.Invalidate()
+		}
 	}
 
 	a.deliverLossCallbacks()
 }
 
+// frameGateTimeout bounds waitForFrameGate. A Wayland window that is
+// minimized or on another workspace gets no frame callbacks at all, so
+// without a bound onUpdate would stop until the window is shown again.
+var frameGateTimeout = 100 * time.Millisecond
+
 // waitForFrameGate blocks while a frame is due but the compositor still holds
 // the previous one (Wayland frame callback pending), so OnDraw would be
 // skipped. Without it the loop spun: it burned a core and ran onUpdate
 // thousands of times per drawn frame. Events that arrive meanwhile are
-// processed; Quit, window close and device loss end the wait.
+// processed; Quit, window close and device loss end the wait. After
+// frameGateTimeout the wait ends with the gate still closed: the loop then
+// ticks onUpdate without drawing, about ten times a second while hidden.
 func (a *App) waitForFrameGate() {
+	if a.frameCallbackReady() {
+		return
+	}
+	deadline := time.Now().Add(frameGateTimeout)
+	timer := time.AfterFunc(frameGateTimeout, a.manager.WakeUp)
+	defer timer.Stop()
 	for !a.frameCallbackReady() && a.running.Load() && a.deviceLostErr == nil &&
-		(a.platWindow == nil || !a.platWindow.ShouldClose()) {
+		(a.platWindow == nil || !a.platWindow.ShouldClose()) && time.Now().Before(deadline) {
 		a.manager.WaitEvents()
 		a.processEventsMultiThread()
 	}
