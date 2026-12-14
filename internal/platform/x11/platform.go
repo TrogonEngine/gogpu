@@ -231,6 +231,9 @@ type Platform struct {
 	// XDND (X Drag-and-Drop) protocol atoms. Nil if init failed (non-fatal).
 	xdnd *xdndAtoms
 
+	// xdndTestConn replaces conn for the XDND target in tests (nil in production).
+	xdndTestConn xdndConn
+
 	// Window registry keyed by X11 ResourceID for event routing.
 	windowMu sync.RWMutex
 	windows  map[ResourceID]*x11Window
