@@ -405,6 +405,8 @@ func newRenderer(platWin platform.PlatformWindow, cfg *Config) (r *Renderer, err
 // or display. The zero-argument form uses the deterministic Pure-Go software
 // backend, which is suitable for golden tests and CI. An optional graphics API
 // can be supplied when a headless render must exercise another backend.
+// GraphicsAPIGLES is not supported: the GLES backend opens its device through
+// a window surface, so it is rejected with an error.
 //
 // The returned renderer owns a GPU device and must be released with Destroy
 // followed by ReleaseInstance when it is no longer needed. RenderToImage is
@@ -436,6 +438,9 @@ func newHeadlessRendererWithRuntime(graphicsAPI []types.GraphicsAPI, runtime hea
 	if len(graphicsAPI) == 1 {
 		api = graphicsAPI[0]
 	}
+	if api == types.GraphicsAPIGLES {
+		return nil, errors.New("gogpu: NewHeadlessRenderer does not support GLES: its device needs a window surface")
+	}
 
 	r := &Renderer{
 		powerPreference: gputypes.PowerPreferenceHighPerformance,
@@ -446,6 +451,9 @@ func newHeadlessRendererWithRuntime(graphicsAPI []types.GraphicsAPI, runtime hea
 		r.ReleaseInstance()
 		return nil, err
 	}
+	// No surface is configured, so the target takes the renderer's format,
+	// as RenderToImage's offscreen target does.
+	r.primary.format = r.surfaceFormat
 	if err := runtime.initAdapterDevice(r); err != nil {
 		r.Destroy()
 		r.ReleaseInstance()

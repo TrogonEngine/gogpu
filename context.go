@@ -277,6 +277,14 @@ func (c *Context) SurfaceView() *wgpu.TextureView {
 		return nil
 	}
 	ws.materializeIdentityPresent()
+	// The caller records and submits its own passes into the view. A deferred
+	// clear and any work already recorded in the shared frame encoder must
+	// reach the queue first, or EndFrame would submit them after the external
+	// work and wipe it.
+	if !ws.flushClear(ws.renderer.device, ws.renderer) {
+		return nil
+	}
+	ws.submitFrameEncoder(ws.renderer)
 	ws.surfaceExposed = true
 	ws.hasGPUWork = true
 	return ws.renderView()

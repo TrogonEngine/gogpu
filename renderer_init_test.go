@@ -156,11 +156,11 @@ func TestNewHeadlessRendererValidationAndCleanup(t *testing.T) {
 		},
 		initAdapterDevice: func(*Renderer) error { return errTestRenderer },
 	}
-	if renderer, err := newHeadlessRendererWithRuntime([]types.GraphicsAPI{types.GraphicsAPIGLES}, runtime); !errors.Is(err, errTestRenderer) || renderer != nil {
+	if renderer, err := newHeadlessRendererWithRuntime([]types.GraphicsAPI{types.GraphicsAPIVulkan}, runtime); !errors.Is(err, errTestRenderer) || renderer != nil {
 		t.Fatalf("adapter failure = renderer %v, error %v", renderer, err)
 	}
-	if gotAPI != types.GraphicsAPIGLES {
-		t.Fatalf("explicit graphics API = %v, want GLES", gotAPI)
+	if gotAPI != types.GraphicsAPIVulkan {
+		t.Fatalf("explicit graphics API = %v, want Vulkan", gotAPI)
 	}
 
 	runtime.initAdapterDevice = func(*Renderer) error { return nil }
@@ -329,5 +329,32 @@ func TestOptionalDeviceFeatures(t *testing.T) {
 				t.Fatalf("request = %+v, want features %#x with default limits", desc, tc.want)
 			}
 		})
+	}
+}
+
+func TestHeadlessRendererReportsFormat(t *testing.T) {
+	r, err := NewHeadlessRenderer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		r.Destroy()
+		r.ReleaseInstance()
+	})
+	if got := r.Format(); got != r.surfaceFormat || got == 0 {
+		t.Fatalf("Format() = %v, want the renderer's format %v", got, r.surfaceFormat)
+	}
+}
+
+// GLES needs a window surface for its device: headless rejects it up front.
+func TestHeadlessRendererRejectsGLES(t *testing.T) {
+	called := false
+	runtime := headlessRuntime{
+		initInstance:      func(*Renderer, types.GraphicsAPI) error { called = true; return nil },
+		initAdapterDevice: func(*Renderer) error { return nil },
+	}
+	r, err := newHeadlessRendererWithRuntime([]types.GraphicsAPI{types.GraphicsAPIGLES}, runtime)
+	if err == nil || r != nil || called {
+		t.Fatalf("GLES headless = renderer %v, error %v, instance created %v; want an early error", r, err, called)
 	}
 }
