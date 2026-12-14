@@ -1921,7 +1921,6 @@ func (r *Renderer) releaseTexturedQuadPipeline() {
 	r.texQuadPipelineInited = false
 }
 
-//nolint:funlen // pipeline init is inherently sequential setup code
 func (r *Renderer) createTexturedQuadPipeline() error {
 	var err error
 

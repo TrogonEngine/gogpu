@@ -530,11 +530,19 @@ func (a *App) startPrimaryWindow(platWindow platform.PlatformWindow) {
 	a.registerPrimaryWindow(platWindow, startHidden)
 }
 
+// onRenderThread runs f on the render thread and waits for it. Once the
+// render thread has stopped, f is skipped: that only happens at shutdown,
+// when there is nothing left to draw, resize or release on it. Callers that
+// build resources use RunOnRenderThreadVoid and check its error instead.
+func (a *App) onRenderThread(f func()) {
+	_ = a.renderLoop.RunOnRenderThreadVoid(f)
+}
+
 // syncInitialSurfaceSize reconciles the GPU surface with the window size
 // before the first frame. On macOS, PhysicalSize can be 0×0 until the first
 // layout, so initRenderer may leave surface configuration pending.
 func (a *App) syncInitialSurfaceSize() {
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	a.onRenderThread(func() {
 		if a.renderer != nil && a.platWindow != nil && a.renderer.primary != nil {
 			pw, ph := a.platWindow.PhysicalSize()
 			if pw > 0 && ph > 0 {
@@ -560,7 +568,7 @@ func (a *App) syncInitialSurfaceSize() {
 // points into unloaded code and SIGSEGVs. Close the display while the ICD
 // is still loaded, release the instance afterwards.
 func (a *App) shutdown(platWindow platform.PlatformWindow) {
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	a.onRenderThread(func() {
 		a.renderer.WaitForGPU()
 		a.renderer.DrainDeferredDestroys()
 		if a.tracker != nil {
@@ -570,12 +578,12 @@ func (a *App) shutdown(platWindow platform.PlatformWindow) {
 			a.onClose()
 		}
 	})
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	a.onRenderThread(func() {
 		a.renderer.Destroy()
 	})
 	platWindow.Destroy()
 	a.manager.Destroy()
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	a.onRenderThread(func() {
 		a.renderer.ReleaseInstance()
 	})
 	a.renderLoop.Stop()
@@ -881,7 +889,7 @@ func (a *App) setTransactionPresent(enabled bool) {
 	if a.renderLoop == nil || a.renderer == nil {
 		return
 	}
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	a.onRenderThread(func() {
 		if a.renderer.primary != nil {
 			a.renderer.primary.setTransactionPresent(enabled)
 		}
@@ -982,7 +990,7 @@ func (a *App) handleSecondaryResize(ev platform.Event) {
 	physW, physH := ev.PhysicalWidth, ev.PhysicalHeight
 	if physW > 0 && physH > 0 {
 		ws := w.surface
-		a.renderLoop.RunOnRenderThreadVoid(func() {
+		a.onRenderThread(func() {
 			ws.resize(physW, physH, a.renderer.device, a.renderer.adapter)
 		})
 	}
@@ -1339,7 +1347,7 @@ func (a *App) renderFrameMultiThread() {
 	}
 
 	// Execute GPU operations on render thread.
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	a.onRenderThread(func() {
 		runInFramePool(func() {
 			a.renderFrameGPU(frames)
 		})
@@ -1559,7 +1567,7 @@ func (a *App) resizeSecondaryWindowsDuringModal() {
 	if len(resizes) == 0 {
 		return
 	}
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	a.onRenderThread(func() {
 		for _, r := range resizes {
 			r.ws.resize(r.w, r.h, a.renderer.device, a.renderer.adapter)
 		}

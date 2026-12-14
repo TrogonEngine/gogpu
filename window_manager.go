@@ -447,7 +447,7 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 			}
 			physW, physH := platWindow.PhysicalSize()
 			if physW > 0 && physH > 0 {
-				a.renderLoop.RunOnRenderThreadVoid(func() {
+				a.onRenderThread(func() {
 					capturedWS.resize(physW, physH, a.renderer.device, a.renderer.adapter)
 				})
 			}
@@ -507,7 +507,7 @@ func (a *App) closeSecondaryWindow(id WindowID) {
 
 	// Release GPU surface on the render thread.
 	if w.surface != nil {
-		a.renderLoop.RunOnRenderThreadVoid(func() {
+		a.onRenderThread(func() {
 			w.surface.destroy()
 		})
 	}

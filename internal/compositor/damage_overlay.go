@@ -269,7 +269,9 @@ func (o *DamageDebugOverlay) renderBuiltIn(ctx gpucontext.DebugOverlayContext) {
 		return
 	}
 
-	if !ensureOverlayPipeline(&o.OverlayPipeline, &o.pipelineErr, o.Device, o.SurfaceFormat, "Damage") {
+	var ok bool
+	ok, o.pipelineErr = ensureOverlayPipeline(&o.OverlayPipeline, o.pipelineErr, o.Device, o.SurfaceFormat, "Damage")
+	if !ok {
 		return
 	}
 

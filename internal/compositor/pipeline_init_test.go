@@ -77,19 +77,20 @@ func TestOverlayPipelineInitFailureIsRemembered(t *testing.T) {
 	var p *OverlayPipeline
 	var failed error
 
-	if ensureOverlayPipeline(&p, &failed, device, badColorFormat, "Test") {
+	var ok bool
+	if ok, failed = ensureOverlayPipeline(&p, failed, device, badColorFormat, "Test"); ok {
 		t.Fatal("ensureOverlayPipeline succeeded with a depth color target")
 	}
 	if failed == nil || p != nil {
 		t.Fatalf("failure not remembered: failed=%v p=%v", failed, p)
 	}
 	// Even with a usable format the remembered failure stops a retry.
-	if ensureOverlayPipeline(&p, &failed, device, gputypes.TextureFormatBGRA8Unorm, "Test") || p != nil {
+	if ok, failed = ensureOverlayPipeline(&p, failed, device, gputypes.TextureFormatBGRA8Unorm, "Test"); ok || p != nil || failed == nil {
 		t.Fatal("ensureOverlayPipeline retried a remembered failure")
 	}
 
 	failed = nil
-	if !ensureOverlayPipeline(&p, &failed, device, gputypes.TextureFormatBGRA8Unorm, "Test") || p == nil {
+	if ok, failed = ensureOverlayPipeline(&p, failed, device, gputypes.TextureFormatBGRA8Unorm, "Test"); !ok || p == nil {
 		t.Fatalf("ensureOverlayPipeline failed with a usable format: %v", failed)
 	}
 	p.Destroy()

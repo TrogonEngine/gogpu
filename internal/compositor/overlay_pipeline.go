@@ -124,30 +124,30 @@ func (p *OverlayPipeline) Destroy() {
 	p.Inited = false
 }
 
-// ensureOverlayPipeline lazily creates the overlay pipeline in *p. A failure
-// is logged once and remembered in *failed so a persistent error is not
+// ensureOverlayPipeline lazily creates the overlay pipeline in *p. failed is
+// the error of an earlier attempt; the error returned replaces it. A failure
+// is logged once and remembered by the caller so a persistent error is not
 // retried (and its partial resources re-created) every frame.
 func ensureOverlayPipeline(
 	p **OverlayPipeline,
-	failed *error,
+	failed error,
 	device *wgpu.Device,
 	surfaceFormat gputypes.TextureFormat,
 	label string,
-) bool {
+) (bool, error) {
 	if *p != nil && (*p).Inited {
-		return true
+		return true, nil
 	}
-	if *failed != nil {
-		return false
+	if failed != nil {
+		return false, failed
 	}
 	pipeline, err := InitOverlayPipeline(device, surfaceFormat, label, OverlayShaderSource)
 	if err != nil {
-		*failed = err
 		slog.Error("gogpu: overlay pipeline init failed", "overlay", label, "err", err)
-		return false
+		return false, err
 	}
 	*p = pipeline
-	return true
+	return true, nil
 }
 
 // initLayouts creates the bind group layout and pipeline layout.

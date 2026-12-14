@@ -213,7 +213,9 @@ func (o *FPSDebugOverlay) logFPS(now time.Time, frameNumber uint64) {
 // renderBar draws the FPS bar (background + colored bar) in the top-right
 // corner of the surface via instanced draw (2 instances, 1 draw call).
 func (o *FPSDebugOverlay) renderBar(ctx gpucontext.DebugOverlayContext) {
-	if !ensureOverlayPipeline(&o.OverlayPipeline, &o.pipelineErr, o.Device, o.SurfaceFormat, "FPS") {
+	var ok bool
+	ok, o.pipelineErr = ensureOverlayPipeline(&o.OverlayPipeline, o.pipelineErr, o.Device, o.SurfaceFormat, "FPS")
+	if !ok {
 		return
 	}
 
