@@ -373,10 +373,12 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 	// GPU operations are thread-bound; surface creation must happen there.
 	var surface *wgpu.Surface
 	var surfaceErr error
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	if err := a.renderLoop.RunOnRenderThreadVoid(func() {
 		displayHandle, windowHandle := platWindow.GetHandle()
 		surface, surfaceErr = a.renderer.instance.CreateSurface(displayHandle, windowHandle)
-	})
+	}); err != nil {
+		surfaceErr = err
+	}
 	if surfaceErr != nil {
 		platWindow.Destroy()
 		return nil, fmt.Errorf("gogpu: create surface: %w", surfaceErr)
@@ -394,7 +396,7 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 	}
 
 	// Configure surface with initial dimensions on the render thread.
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	if err := a.renderLoop.RunOnRenderThreadVoid(func() {
 		pw, ph := platWindow.PhysicalSize()
 		if pw > 0 && ph > 0 {
 			ws.width = uint32(pw)  //nolint:gosec // G115: validated positive above
@@ -405,7 +407,12 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 				ws.state = SurfaceConfigured
 			}
 		}
-	})
+	}); err != nil {
+		// The render thread stopped between surface creation and
+		// configuration; it can no longer release the surface either.
+		platWindow.Destroy()
+		return nil, fmt.Errorf("gogpu: configure surface: %w", err)
+	}
 
 	// Show the window now that the GPU surface is ready — mirrors the primary
 	// window path in app.go where Show() is called after GPU init.

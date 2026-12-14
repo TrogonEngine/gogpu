@@ -2,6 +2,7 @@ package gogpu
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"runtime"
 	"sync"
@@ -16,7 +17,9 @@ import (
 )
 
 type appRenderLoop interface {
-	RunOnRenderThreadVoid(fn func())
+	// RunOnRenderThreadVoid runs fn on the render thread and waits. It
+	// returns an error, without running fn, if the render thread stopped.
+	RunOnRenderThreadVoid(fn func()) error
 	Stop()
 	RequestResize(w, h uint32)
 	ConsumePendingResize() (uint32, uint32, bool)
@@ -890,7 +893,7 @@ func (a *App) setTransactionPresent(enabled bool) {
 func (a *App) initRenderer(platWindow platform.PlatformWindow) error {
 	// Initialize renderer on render thread (all GPU operations must be on same thread)
 	var initErr error
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	if err := a.renderLoop.RunOnRenderThreadVoid(func() {
 		a.renderer, initErr = newRenderer(platWindow, &a.config)
 		if a.renderer != nil {
 			// Loss delivery (P2-API-009): the render thread nudges the event
@@ -898,7 +901,9 @@ func (a *App) initRenderer(platWindow platform.PlatformWindow) error {
 			// unrelated event. RequestRedraw is safe from any goroutine.
 			a.renderer.wake = a.RequestRedraw
 		}
-	})
+	}); err != nil {
+		return fmt.Errorf("gogpu: init renderer: %w", err)
+	}
 	if initErr != nil {
 		return initErr
 	}
