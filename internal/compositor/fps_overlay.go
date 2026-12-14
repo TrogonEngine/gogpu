@@ -118,6 +118,14 @@ type FPSDebugOverlay struct {
 	Mode FPSDebugMode
 }
 
+// Destroy releases the overlay's GPU pipeline resources. The overlay
+// re-creates them if it draws again.
+func (o *FPSDebugOverlay) Destroy() {
+	o.OverlayPipeline.Destroy()
+	o.OverlayPipeline = nil
+	o.pipelineErr = nil
+}
+
 // Name returns the overlay identifier for registration and env var filtering.
 func (o *FPSDebugOverlay) Name() string { return OverlayNameFPS }
 

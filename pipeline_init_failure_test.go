@@ -3,6 +3,8 @@ package gogpu
 import (
 	"testing"
 
+	"github.com/gogpu/gogpu/internal/compositor"
+	"github.com/gogpu/gpucontext"
 	"github.com/gogpu/gputypes"
 )
 
@@ -61,5 +63,38 @@ func TestTexturedQuadPipelineInitFailureReleasesAndIsRemembered(t *testing.T) {
 	}
 	if r.texQuadShader != nil || r.texQuadPipelineInited {
 		t.Fatal("second init retried a remembered failure")
+	}
+}
+
+// Built-in debug overlays release their pipelines when their surface is
+// torn down (window close and Renderer.Destroy).
+func TestRenderTargetDestroyReleasesDebugOverlays(t *testing.T) {
+	r, err := NewHeadlessRenderer()
+	if err != nil {
+		t.Skipf("headless renderer unavailable: %v", err)
+	}
+	t.Cleanup(func() {
+		r.Destroy()
+		r.ReleaseInstance()
+	})
+
+	ws := &RenderTarget{renderer: r}
+	damage := &compositor.DamageDebugOverlay{}
+	fps := &compositor.FPSDebugOverlay{}
+	for _, slot := range []**compositor.OverlayPipeline{&damage.OverlayPipeline, &fps.OverlayPipeline} {
+		p, err := compositor.InitOverlayPipeline(r.device, r.surfaceFormat, "Test", compositor.OverlayShaderSource)
+		if err != nil {
+			t.Fatalf("InitOverlayPipeline: %v", err)
+		}
+		*slot = p
+	}
+	ws.debugOverlays = []gpucontext.DebugOverlay{damage, fps}
+
+	ws.destroy()
+	if damage.OverlayPipeline != nil || fps.OverlayPipeline != nil {
+		t.Fatal("RenderTarget.destroy kept debug overlay pipelines")
+	}
+	if ws.debugOverlays != nil {
+		t.Fatal("RenderTarget.destroy kept the debug overlays")
 	}
 }

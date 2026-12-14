@@ -2469,9 +2469,25 @@ func (r *Renderer) destroyBlitPipeline() {
 	r.blitPipeline.Destroy()
 }
 
+// destroyDebugOverlays releases the GPU resources of the built-in debug
+// overlays (damage, FPS). Overlays registered by other packages own their
+// resources and are left alone.
+func (ws *RenderTarget) destroyDebugOverlays() {
+	for _, ov := range ws.debugOverlays {
+		switch o := ov.(type) {
+		case *compositor.DamageDebugOverlay:
+			o.Destroy()
+		case *compositor.FPSDebugOverlay:
+			o.Destroy()
+		}
+	}
+	ws.debugOverlays = nil
+}
+
 // destroy releases all resources owned by this window surface.
 func (ws *RenderTarget) destroy() {
 	ws.discardFrameEncoder()
+	ws.destroyDebugOverlays()
 	ws.releaseTexQuadUniformChunks()
 	ws.releaseCompositionTexture()
 	if ws.currentView != nil {

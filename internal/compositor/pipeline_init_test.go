@@ -98,3 +98,41 @@ func TestOverlayPipelineInitFailureIsRemembered(t *testing.T) {
 	}
 	p.Destroy() // idempotent
 }
+
+func TestDebugOverlaysDestroyReleasePipeline(t *testing.T) {
+	device := newTestDevice(t)
+	for _, tc := range []struct {
+		name    string
+		overlay interface {
+			Destroy()
+			pipeline() *OverlayPipeline
+		}
+	}{
+		{name: "damage", overlay: &DamageDebugOverlay{}},
+		{name: "fps", overlay: &FPSDebugOverlay{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := InitOverlayPipeline(device, gputypes.TextureFormatBGRA8Unorm, tc.name, OverlayShaderSource)
+			if err != nil {
+				t.Fatalf("InitOverlayPipeline: %v", err)
+			}
+			switch o := tc.overlay.(type) {
+			case *DamageDebugOverlay:
+				o.OverlayPipeline = p
+			case *FPSDebugOverlay:
+				o.OverlayPipeline = p
+			}
+			tc.overlay.Destroy()
+			if tc.overlay.pipeline() != nil {
+				t.Fatal("Destroy kept the overlay pipeline")
+			}
+			if p.pipeline != nil || p.shader != nil || p.uniformBuffer != nil || p.Inited {
+				t.Fatal("Destroy did not release the pipeline resources")
+			}
+			tc.overlay.Destroy() // idempotent, nil pipeline
+		})
+	}
+}
+
+func (o *DamageDebugOverlay) pipeline() *OverlayPipeline { return o.OverlayPipeline }
+func (o *FPSDebugOverlay) pipeline() *OverlayPipeline    { return o.OverlayPipeline }

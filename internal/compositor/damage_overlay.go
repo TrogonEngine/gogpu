@@ -123,6 +123,14 @@ type DamageDebugOverlay struct {
 	Mode DamageDebugMode
 }
 
+// Destroy releases the overlay's GPU pipeline resources. The overlay
+// re-creates them if it draws again.
+func (o *DamageDebugOverlay) Destroy() {
+	o.OverlayPipeline.Destroy()
+	o.OverlayPipeline = nil
+	o.pipelineErr = nil
+}
+
 // Name returns the overlay identifier for registration and env var filtering.
 func (o *DamageDebugOverlay) Name() string { return OverlayNameDamage }
 
