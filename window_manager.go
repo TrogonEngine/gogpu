@@ -2,9 +2,9 @@ package gogpu
 
 import (
 	"fmt"
-	"log/slog"
 	"sync"
 
+	"github.com/gogpu/gogpu/gpu/types"
 	"github.com/gogpu/gogpu/internal/platform"
 	"github.com/gogpu/gpucontext"
 	"github.com/gogpu/wgpu"
@@ -88,7 +88,7 @@ func (w *Window) safeOnClose() bool {
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				slog.Warn("gogpu: panic in window close callback",
+				slogger().Warn("gogpu: panic in window close callback",
 					"windowID", w.id, "panic", r)
 				ok = false
 			}
@@ -279,9 +279,9 @@ func (wm *WindowManager) count() int {
 }
 
 // focusedWindow returns the currently focused window, or nil if none.
-// Used by VSync strategy: focused window = Fifo, others = Immediate (ADR-010).
-// Will be called when VSync switching is wired into the multi-window frame loop.
-func (wm *WindowManager) focusedWindow() *Window { //nolint:unused // VSync switching will call this when surface reconfigure is wired
+// Used to hand the IME on when a window closes, and by the VSync strategy:
+// focused window = Fifo, others = Immediate (ADR-010).
+func (wm *WindowManager) focusedWindow() *Window {
 	wm.mu.RLock()
 	defer wm.mu.RUnlock()
 	if wm.focused == 0 {
@@ -352,19 +352,7 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 	}
 
 	// Create platform window via PlatformManager.
-	platWindow, err := a.manager.CreateWindow(platform.Config{
-		Title:       config.Title,
-		Width:       config.Width,
-		Height:      config.Height,
-		Resizable:   config.Resizable,
-		Fullscreen:  config.Fullscreen,
-		Frameless:   config.Frameless,
-		Transparent: config.Transparent,
-		UseDirectComposition: config.Transparent &&
-			a.config.GraphicsAPI == GraphicsAPIDX12,
-		TabbingMode:       int(config.TabbingMode),
-		TabbingIdentifier: config.TabbingIdentifier,
-	})
+	platWindow, err := a.manager.CreateWindow(platformWindowConfig(config, a.config.GraphicsAPI))
 	if err != nil {
 		return nil, fmt.Errorf("gogpu: create window: %w", err)
 	}
@@ -402,7 +390,7 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 			ws.width = uint32(pw)  //nolint:gosec // G115: validated positive above
 			ws.height = uint32(ph) //nolint:gosec // G115: validated positive above
 			if cfgErr := ws.configure(a.renderer.device, a.renderer.adapter); cfgErr != nil {
-				slog.Warn("gogpu: failed to configure secondary surface", "err", cfgErr)
+				slogger().Warn("gogpu: failed to configure secondary surface", "err", cfgErr)
 			} else {
 				ws.state = SurfaceConfigured
 			}
@@ -416,7 +404,9 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 
 	// Show the window now that the GPU surface is ready — mirrors the primary
 	// window path in app.go where Show() is called after GPU init.
-	platWindow.Show()
+	if !config.StartHidden {
+		platWindow.Show()
+	}
 
 	// Allocate internal ID
 	internalID := a.windowManager.allocate()
@@ -429,7 +419,8 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 		surface:         ws,
 		platWindow:      platWindow,
 		headerAlignment: config.HeaderAlignment,
-		visible:         true,
+		visible:         !config.StartHidden,
+		startHidden:     config.StartHidden,
 	}
 
 	applyHeaderAlignment(platWindow, config.HeaderAlignment)
@@ -485,6 +476,31 @@ func (a *App) WindowCount() int {
 	return a.windowManager.count()
 }
 
+// platformWindowConfig is the platform part of a window Config, the same for
+// the primary window and NewWindow. api is the app's graphics API (window
+// transparency on DX12 goes through DirectComposition).
+func platformWindowConfig(config Config, api types.GraphicsAPI) platform.Config {
+	return platform.Config{
+		Title:       config.Title,
+		Width:       config.Width,
+		Height:      config.Height,
+		Resizable:   config.Resizable,
+		Fullscreen:  config.Fullscreen,
+		Frameless:   config.Frameless,
+		Transparent: config.Transparent,
+		UseDirectComposition: config.Transparent &&
+			api == GraphicsAPIDX12,
+		MinWidth:          config.MinWidth,
+		MinHeight:         config.MinHeight,
+		MaxWidth:          config.MaxWidth,
+		MaxHeight:         config.MaxHeight,
+		Icon:              config.Icon,
+		LayerShell:        layerShellFromConfig(config.LayerShell),
+		TabbingMode:       int(config.TabbingMode),
+		TabbingIdentifier: config.TabbingIdentifier,
+	}
+}
+
 // closeSecondaryWindow removes a secondary window and releases its GPU and
 // platform resources. The GPU surface is released on the render thread.
 // Does nothing if the window is the primary window (use Quit() instead).
@@ -506,18 +522,38 @@ func (a *App) closeSecondaryWindow(id WindowID) {
 	}
 
 	// Release GPU surface on the render thread.
-	if w.surface != nil {
+	if surface := w.surface; surface != nil {
 		a.onRenderThread(func() {
-			w.surface.destroy()
+			surface.destroy()
 		})
+		w.surface = nil
 	}
 
-	// Destroy the platform window.
+	// The IME follows the focus: hand it to the window that keeps the focus
+	// instead of leaving it on (or dropping it from) the closed one.
+	if a.detachIMEWindow(w.platWindow) {
+		if next := a.windowManager.focusedWindow(); next != nil && next.platWindow != nil {
+			a.attachIMEWindow(next.platWindow)
+		}
+	}
+
+	// Destroy the platform window. Hide it first: on Linux the primary
+	// window's Destroy is a no-op (the platform tears it down at shutdown),
+	// and it must not stay on screen showing its last frame while the app
+	// runs on with other windows.
 	if w.platWindow != nil {
+		w.platWindow.Hide()
 		w.platWindow.Destroy()
+		// A closed *Window must not reach a platform window again: on X11 a
+		// destroyed secondary window's methods fall through to the primary.
+		w.platWindow = nil
 	}
 
 	w.visible = false
+	if a.eventSource != nil {
+		// Touches on the closed window will never be released.
+		a.eventSource.resetGestureRecognizer()
+	}
 
 	if a.onAnyWindowClosed != nil {
 		a.onAnyWindowClosed(id)

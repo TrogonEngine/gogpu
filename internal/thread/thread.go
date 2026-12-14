@@ -13,10 +13,12 @@
 package thread
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"sync/atomic"
 )
 
@@ -31,6 +33,27 @@ type Thread struct {
 	done    chan struct{} // closed by Stop
 	exited  chan struct{} // closed by the worker after draining funcs
 	running atomic.Bool
+	goid    uint64 // ID of the goroutine that runs funcs, set before New returns
+}
+
+// currentGoroutineID returns the ID of the calling goroutine, read from the
+// header line of its stack trace ("goroutine N [...").
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	b := buf[:runtime.Stack(buf[:], false)]
+	b = bytes.TrimPrefix(b, []byte("goroutine "))
+	if i := bytes.IndexByte(b, ' '); i > 0 {
+		b = b[:i]
+	}
+	id, _ := strconv.ParseUint(string(b), 10, 64)
+	return id
+}
+
+// onThread reports whether the caller is the thread's own goroutine. A
+// synchronous call from there must run inline: queuing it would wait on
+// the very loop that is executing the caller.
+func (t *Thread) onThread() bool {
+	return t.goid != 0 && currentGoroutineID() == t.goid
 }
 
 // New creates a new thread and starts it.
@@ -51,6 +74,7 @@ func New() *Thread {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 
+		t.goid = currentGoroutineID()
 		close(ready) // Signal that thread is ready
 
 		for {
@@ -114,12 +138,20 @@ func (t *Thread) drain() {
 
 // submit queues wrapped and waits for its result. It returns ErrStopped if
 // the thread stops before wrapped runs.
+//
+// Called from the thread's own goroutine, wrapped runs inline: queuing it
+// would wait on the very loop that is executing the caller. That holds
+// during the drain after Stop as well.
 func (t *Thread) submit(wrapped func(chan<- threadResult)) (threadResult, error) {
+	res := make(chan threadResult, 1)
+	if t.onThread() {
+		wrapped(res)
+		return <-res, nil
+	}
 	if !t.running.Load() {
 		return threadResult{}, ErrStopped
 	}
 
-	res := make(chan threadResult, 1)
 	select {
 	case t.funcs <- func() { wrapped(res) }:
 	case <-t.done:

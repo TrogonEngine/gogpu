@@ -1,5 +1,7 @@
 package gogpu
 
+import "sync/atomic"
+
 // Invalidator provides goroutine-safe redraw request coalescing.
 //
 // Uses a buffered channel (capacity 1) as a lock-free coalescing signal.
@@ -7,14 +9,23 @@ package gogpu
 // This follows the Gio pattern for cross-goroutine invalidation.
 type Invalidator struct {
 	ch     chan struct{}
-	wakeup func()
+	wakeup atomic.Pointer[func()]
 }
 
 func newInvalidator(wakeup func()) *Invalidator {
-	return &Invalidator{
-		ch:     make(chan struct{}, 1),
-		wakeup: wakeup,
+	inv := &Invalidator{ch: make(chan struct{}, 1)}
+	inv.setWakeup(wakeup)
+	return inv
+}
+
+// setWakeup sets the function that unblocks the event loop. Safe to call
+// while other goroutines Invalidate.
+func (inv *Invalidator) setWakeup(wakeup func()) {
+	if wakeup == nil {
+		inv.wakeup.Store(nil)
+		return
 	}
+	inv.wakeup.Store(&wakeup)
 }
 
 // Invalidate requests a redraw. Safe to call from any goroutine.
@@ -26,8 +37,8 @@ func (inv *Invalidator) Invalidate() {
 	case inv.ch <- struct{}{}:
 	default:
 	}
-	if inv.wakeup != nil {
-		inv.wakeup()
+	if wakeup := inv.wakeup.Load(); wakeup != nil {
+		(*wakeup)()
 	}
 }
 

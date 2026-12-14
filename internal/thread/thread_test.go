@@ -240,3 +240,49 @@ func TestCallsDuringStopDoNotHang(t *testing.T) {
 	waitOrFail(t, asyncDone, "CallAsync after Stop")
 	waitOrFail(t, th.exited, "worker exit")
 }
+
+// A synchronous call made from the thread itself runs inline instead of
+// waiting on the loop that is executing it.
+func TestNestedCallsRunInline(t *testing.T) {
+	th := New()
+	defer th.Stop()
+
+	done := make(chan any, 1)
+	go func() {
+		got, err := th.Call(func() any {
+			var inner bool
+			if err := th.CallVoid(func() { inner = true }); err != nil {
+				return err
+			}
+			v, err := th.Call(func() any { return 7 })
+			if err != nil {
+				return err
+			}
+			return [2]any{inner, v}
+		})
+		if err != nil {
+			got = err
+		}
+		done <- got
+	}()
+	select {
+	case got := <-done:
+		if got != [2]any{true, 7} {
+			t.Fatalf("nested calls = %v, want [true 7]", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("nested Call from the thread deadlocked")
+	}
+}
+
+func TestCurrentGoroutineIDDistinct(t *testing.T) {
+	id := currentGoroutineID()
+	if id == 0 {
+		t.Fatal("currentGoroutineID returned 0")
+	}
+	other := make(chan uint64)
+	go func() { other <- currentGoroutineID() }()
+	if o := <-other; o == id || o == 0 {
+		t.Fatalf("goroutine IDs %d and %d, want distinct non-zero", id, o)
+	}
+}

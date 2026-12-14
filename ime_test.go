@@ -226,7 +226,7 @@ func TestAppIMEControllerConcurrentWithWindowLifecycle(t *testing.T) {
 	}
 	for range 200 {
 		app.attachIMEWindow(window)
-		app.detachIMEWindow()
+		app.detachIMEWindow(window)
 	}
 	close(stop)
 	wg.Wait()

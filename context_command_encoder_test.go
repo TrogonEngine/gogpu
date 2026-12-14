@@ -611,3 +611,42 @@ func TestSubmitFrameEncoderReportsUniformWriteFailure(t *testing.T) {
 		t.Fatalf("failed frame submissions = %d, want 0", got)
 	}
 }
+
+// An external renderer records into SurfaceView with its own encoder and
+// submits it right away. A clear requested before must reach the queue
+// first; deferred to EndFrame it would wipe the external work.
+func TestContextSurfaceViewFlushesPendingClear(t *testing.T) {
+	ctx, target, rec := newSharedEncoderTestContext(t)
+	target.clear(0.1, 0.2, 0.3, 1)
+
+	if view := ctx.SurfaceView(); view == nil {
+		t.Fatal("SurfaceView returned nil")
+	}
+	if target.hasPendingClear {
+		t.Fatal("pending clear survived SurfaceView")
+	}
+	if got := rec.Counts().Submits; got != 1 {
+		t.Fatalf("submissions after SurfaceView = %d, want 1 (the clear)", got)
+	}
+}
+
+// Work already recorded in the shared frame encoder, the clear included,
+// must be submitted before the external work too.
+func TestContextSurfaceViewSubmitsSharedEncoderWork(t *testing.T) {
+	ctx, target, rec := newSharedEncoderTestContext(t)
+	if ctx.CommandEncoder() == nil {
+		t.Fatal("CommandEncoder returned nil")
+	}
+	target.clear(0.1, 0.2, 0.3, 1)
+
+	if view := ctx.SurfaceView(); view == nil {
+		t.Fatal("SurfaceView returned nil")
+	}
+	if target.hasPendingClear || target.frameEncoder != nil {
+		t.Fatalf("pending clear = %v, frame encoder kept = %v; want both gone",
+			target.hasPendingClear, target.frameEncoder != nil)
+	}
+	if got := rec.Counts().Submits; got != 1 {
+		t.Fatalf("submissions after SurfaceView = %d, want 1", got)
+	}
+}

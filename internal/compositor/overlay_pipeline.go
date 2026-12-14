@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"image"
-	"log/slog"
 	"math"
 
 	"github.com/gogpu/gputypes"
@@ -143,7 +142,7 @@ func ensureOverlayPipeline(
 	}
 	pipeline, err := InitOverlayPipeline(device, surfaceFormat, label, OverlayShaderSource)
 	if err != nil {
-		slog.Error("gogpu: overlay pipeline init failed", "overlay", label, "err", err)
+		logger().Error("gogpu: overlay pipeline init failed", "overlay", label, "err", err)
 		return false, err
 	}
 	*p = pipeline
@@ -292,7 +291,7 @@ func (p *OverlayPipeline) RenderInstances(
 	binary.LittleEndian.PutUint32(p.uniformData[0:4], math.Float32bits(float32(surfW)))
 	binary.LittleEndian.PutUint32(p.uniformData[4:8], math.Float32bits(float32(surfH)))
 	if err := device.Queue().WriteBuffer(p.uniformBuffer, 0, p.uniformData); err != nil {
-		slog.Error("compositor: overlay WriteBuffer (uniform) failed", "err", err)
+		logger().Error("compositor: overlay WriteBuffer (uniform) failed", "err", err)
 		return
 	}
 
@@ -308,14 +307,14 @@ func (p *OverlayPipeline) RenderInstances(
 			Usage: gputypes.BufferUsageVertex | gputypes.BufferUsageCopyDst,
 		})
 		if err != nil {
-			slog.Error("compositor: overlay CreateBuffer (instances) failed", "err", err)
+			logger().Error("compositor: overlay CreateBuffer (instances) failed", "err", err)
 			return
 		}
 		p.instanceBufSize = needed
 	}
 
 	if err := device.Queue().WriteBuffer(p.instanceBuf, 0, instanceData); err != nil {
-		slog.Error("compositor: overlay WriteBuffer (instances) failed", "err", err)
+		logger().Error("compositor: overlay WriteBuffer (instances) failed", "err", err)
 		return
 	}
 
@@ -329,7 +328,7 @@ func (p *OverlayPipeline) RenderInstances(
 		},
 	})
 	if err != nil {
-		slog.Error("compositor: overlay BeginRenderPass failed", "err", err)
+		logger().Error("compositor: overlay BeginRenderPass failed", "err", err)
 		return
 	}
 
@@ -339,6 +338,6 @@ func (p *OverlayPipeline) RenderInstances(
 	renderPass.Draw(gputypes.DrawArgs{VertexCount: 6, InstanceCount: instanceCount})
 
 	if err := renderPass.End(); err != nil {
-		slog.Error("compositor: overlay End render pass failed", "err", err)
+		logger().Error("compositor: overlay End render pass failed", "err", err)
 	}
 }

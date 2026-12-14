@@ -14,6 +14,7 @@ import (
 // the same units as the drop.
 func TestDragEvents_ReachTheirCallbacks(t *testing.T) {
 	app := newTestApp()
+	app.invalidator = newInvalidator(func() {})
 	var got []string
 	app.OnDragEnter(func(paths []string, x, y float64) {
 		got = append(got, "enter")
@@ -48,7 +49,7 @@ func TestDragEvents_ReachTheirCallbacks(t *testing.T) {
 	if want := []string{"enter", "move", "leave", "enter", "drop"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("callbacks fired %v, want %v", got, want)
 	}
-	if !app.pendingRedraw.Load() {
+	if !app.invalidator.Consume() {
 		t.Error("a drag event must request a redraw so the app can show the drop target")
 	}
 }

@@ -3,6 +3,7 @@ package gogpu
 import (
 	"fmt"
 	"io"
+	"reflect"
 	"sync"
 )
 
@@ -71,15 +72,26 @@ func (t *resourceTracker) Untrack(c io.Closer) {
 	defer t.mu.Unlock()
 
 	for i, r := range t.resources {
-		if r.closer == c {
-			// Remove by swapping with last element (order doesn't matter for removal,
-			// CloseAll iterates in reverse anyway).
-			t.resources[i] = t.resources[len(t.resources)-1]
+		if sameCloser(r.closer, c) {
+			// Shift the tail down: CloseAll relies on registration order for
+			// its LIFO close sequence.
+			copy(t.resources[i:], t.resources[i+1:])
 			t.resources[len(t.resources)-1] = trackedResource{} // Clear for GC
 			t.resources = t.resources[:len(t.resources)-1]
 			return
 		}
 	}
+}
+
+// sameCloser reports whether a and b are the same closer. Interface equality
+// panics when the dynamic type is not comparable (a func, map or slice
+// closer); such a closer has no identity to match and is never equal.
+func sameCloser(a, b io.Closer) bool {
+	ta := reflect.TypeOf(a)
+	if ta != reflect.TypeOf(b) || !ta.Comparable() {
+		return false
+	}
+	return a == b
 }
 
 // CloseAll closes all tracked resources in LIFO (reverse) order.
