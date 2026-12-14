@@ -5,6 +5,7 @@ package wayland
 import (
 	"runtime"
 	"slices"
+	"syscall"
 	"testing"
 	"unsafe"
 )
@@ -109,6 +110,32 @@ func TestToplevelConfigureTracksTiling(t *testing.T) {
 		configure(s.states...)
 		if got := h.IsTiled(); got != s.want {
 			t.Errorf("%s: IsTiled() = %v, want %v", s.name, got, s.want)
+		}
+	}
+}
+
+// The compositor hands the client a keymap fd per keymap event; it must be
+// closed whether or not anyone handles the event.
+func TestKeymapFDIsClosed(t *testing.T) {
+	previous := inputCallbackHandle
+	t.Cleanup(func() { inputCallbackHandle = previous })
+
+	for _, handle := range []*LibwaylandHandle{
+		nil,
+		{inputCallbacks: &InputCallbacks{}},
+		{inputCallbacks: &InputCallbacks{OnKeyboardKeymap: func(uint32, int, uint32) {}}},
+	} {
+		inputCallbackHandle = handle
+		var p [2]int
+		if err := syscall.Pipe2(p[:], syscall.O_CLOEXEC); err != nil {
+			t.Fatal(err)
+		}
+		inputKeyboardKeymapCb(0, 0, uintptr(KeyboardKeymapFormatXKBV1), uintptr(p[0]), 0)
+		var buf [1]byte
+		syscall.Close(p[1])
+		if _, err := syscall.Read(p[0], buf[:]); err != syscall.EBADF {
+			t.Errorf("keymap fd still open (read err %v)", err)
+			syscall.Close(p[0])
 		}
 	}
 }

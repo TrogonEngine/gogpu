@@ -180,17 +180,24 @@ func xiSelectEventsRequest(order ByteOrder, majorOpcode uint8, window ResourceID
 	return e.Bytes()
 }
 
+// xiDeviceEventFixedSize is the size of xXIDeviceEvent before its variable
+// button mask, valuator mask and axis values: 16 bytes of GenericEvent header,
+// then 64 bytes of device fields (detail through group).
+const xiDeviceEventFixedSize = 80
+
 // ParseXIDeviceEvent parses an XI2 device event from a GenericEvent.
-// The data must contain the full event (32-byte header + payload).
+// The data must contain the full event (fixed part + variable payload).
 func (c *Connection) ParseXIDeviceEvent(ge *GenericEvent) (*XIDeviceEvent, error) {
 	buf := ge.Data
-	if len(buf) < 96 { // 32 header + 64 fixed payload minimum
+	if len(buf) < xiDeviceEventFixedSize {
 		return nil, fmt.Errorf("xinput2: device event too short (%d bytes)", len(buf))
 	}
 
 	d := NewDecoder(c.byteOrder, buf)
 
-	// GenericEvent header (32 bytes)
+	// xXIDeviceEvent (XI2proto.h): the device fields follow the 16 bytes of
+	// GenericEvent header directly; unlike core events there is no padding
+	// up to 32 bytes before them.
 	_, _ = d.Uint8()          // type (35)
 	_, _ = d.Uint8()          // extension
 	seq, _ := d.Uint16()      // sequence number
@@ -199,10 +206,6 @@ func (c *Connection) ParseXIDeviceEvent(ge *GenericEvent) (*XIDeviceEvent, error
 	deviceID, _ := d.Uint16() // device ID
 	time, _ := d.Uint32()     // timestamp
 
-	// Remaining 16 bytes of GenericEvent header (padding/reserved)
-	_ = d.Skip(16)
-
-	// Fixed payload (64 bytes at offset 32)
 	detail, _ := d.Uint32()     // touch ID
 	root, _ := d.Uint32()       // root window
 	event, _ := d.Uint32()      // event window
@@ -229,17 +232,26 @@ func (c *Connection) ParseXIDeviceEvent(ge *GenericEvent) (*XIDeviceEvent, error
 	// Variable: buttons mask (buttonsLen * 4 bytes)
 	var buttonsMask []byte
 	if buttonsLen > 0 {
-		buttonsMask, _ = d.Bytes(int(buttonsLen) * 4)
+		var err error
+		if buttonsMask, err = d.Bytes(int(buttonsLen) * 4); err != nil {
+			return nil, fmt.Errorf("xinput2: device event buttons mask truncated: %w", err)
+		}
 	}
 
 	// Variable: valuators mask (valuatorsLen * 4 bytes)
 	var valuatorsMask []byte
 	if valuatorsLen > 0 {
-		valuatorsMask, _ = d.Bytes(int(valuatorsLen) * 4)
+		var err error
+		if valuatorsMask, err = d.Bytes(int(valuatorsLen) * 4); err != nil {
+			return nil, fmt.Errorf("xinput2: device event valuator mask truncated: %w", err)
+		}
 	}
 
 	// Variable: axis values (FP3232, 8 bytes each, one per set bit in valuators)
 	numValuators := popcount(valuatorsMask)
+	if d.Remaining() < numValuators*8 {
+		return nil, fmt.Errorf("xinput2: device event has %d valuators but %d bytes of values", numValuators, d.Remaining())
+	}
 	var axisValues []float64
 	if numValuators > 0 {
 		axisValues = make([]float64, numValuators)

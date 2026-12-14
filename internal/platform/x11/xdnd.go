@@ -343,6 +343,8 @@ func (p *Platform) waitForXdndSelectionNotify(w *x11Window) PlatformEvent {
 
 		event, err := p.xdndIO().PollEventTimeout(50 * time.Millisecond)
 		if err != nil {
+			// The connection is gone; PollEvents reports it next. The
+			// XdndFinished below fails harmlessly, the drag still ends.
 			slog.Warn("xdnd: connection error while waiting for SelectionNotify", "err", err)
 			return p.endXdndWithoutDrop(w)
 		}
@@ -355,16 +357,46 @@ func (p *Platform) waitForXdndSelectionNotify(w *x11Window) PlatformEvent {
 			if e.Selection == p.xdnd.Selection && e.Requestor == w.window {
 				return p.processXdndSelectionNotify(w, e)
 			}
+			p.queueUnrelatedEvent(event)
 
 		case *ClientMessageEvent:
-			if p.xdnd != nil && e.Type == p.xdnd.Position {
+			switch {
+			case p.xdnd != nil && e.Type == p.xdnd.Position:
 				// Update position only — do NOT send XdndStatus after drop
 				// (spec does not allow target to answer positions post-drop).
 				x, y := p.xdndWindowPosition(w, e.Data32()[2])
 				w.xdndState.lastX = x
 				w.xdndState.lastY = y
+			case p.isXdndMessage(e):
+				// Other XDND messages have no place mid-drop.
+			default:
+				p.queueUnrelatedEvent(event)
 			}
+
+		default:
+			p.queueUnrelatedEvent(event)
 		}
+	}
+}
+
+// isXdndMessage reports whether e is one of the XDND protocol messages.
+func (p *Platform) isXdndMessage(e *ClientMessageEvent) bool {
+	if p.xdnd == nil {
+		return false
+	}
+	switch e.Type {
+	case p.xdnd.Enter, p.xdnd.Position, p.xdnd.Status, p.xdnd.Leave, p.xdnd.Drop, p.xdnd.Finished:
+		return true
+	}
+	return false
+}
+
+// queueUnrelatedEvent handles an event read while waiting for a specific
+// reply and queues what it produces, so keys, resizes and close requests
+// that arrive meanwhile reach the application.
+func (p *Platform) queueUnrelatedEvent(event Event) {
+	if pe := p.handleEvent(event); pe.Type != EventTypeNone {
+		p.primary.queueEvent(pe)
 	}
 }
 

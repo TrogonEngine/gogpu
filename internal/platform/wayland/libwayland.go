@@ -189,6 +189,10 @@ type LibwaylandHandle struct {
 	confinedPointer       uintptr // current zwp_confined_pointer_v1* (or 0)
 	relativePointer       uintptr // current zwp_relative_pointer_v1* (or 0)
 	pointerEnterSerial    uint32  // last wl_pointer.enter serial (needed for set_cursor)
+	// inputSerial is the serial of the latest user input (key, button,
+	// touch, keyboard focus), which set_selection must carry: compositors
+	// may ignore a selection set with a pointer-enter serial.
+	inputSerial atomic.Uint32
 
 	// Cursor shape (wp_cursor_shape_manager_v1)
 	cursorShapeMgr       uintptr // wp_cursor_shape_manager_v1* manager proxy (or 0)
@@ -206,6 +210,7 @@ type LibwaylandHandle struct {
 
 	// Clipboard (wl_data_device_manager protocol)
 	clipboardMgr          uintptr    // wl_data_device_manager* proxy (or 0)
+	clipboardMgrVersion   uint32     // version clipboardMgr was bound at
 	clipboardDevice       uintptr    // wl_data_device* proxy (or 0)
 	clipboardSource       uintptr    // current wl_data_source* we own (or 0)
 	clipboardOffer        uintptr    // current wl_data_offer* from selection event (or 0)
@@ -214,6 +219,12 @@ type LibwaylandHandle struct {
 	ownsClipboard         bool       // true if our source is the active clipboard
 	clipboardOfferHasText bool       // true if current offer advertised text/plain mime
 	clipboardMu           sync.Mutex // protects clipboard state
+
+	// offerMIMEs records what each new wl_data_offer advertised until the
+	// selection or drag-enter event says what it is for (guarded by
+	// clipboardMu). Keeping it per offer stops a drag over the window from
+	// changing what the clipboard is thought to hold.
+	offerMIMEs map[uintptr]offerMIMEs
 
 	// Drag-and-drop (wl_data_device DnD events, same manager/device as clipboard)
 	dndOffer      uintptr // current DnD wl_data_offer* (or 0, valid between enter and leave/drop)
