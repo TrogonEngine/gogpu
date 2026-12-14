@@ -131,14 +131,14 @@ func TestBeginFrame_SkipsWhenNotConfigured(t *testing.T) {
 	}
 }
 
-// errorRecords returns the error-level records logged through slog.Default
-// for the rest of the test.
+// errorRecords returns the error-level records logged through the package
+// logger for the rest of the test.
 func errorRecords(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var records bytes.Buffer
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&records, &slog.HandlerOptions{Level: slog.LevelError})))
-	t.Cleanup(func() { slog.SetDefault(old) })
+	old := Logger()
+	SetLogger(slog.New(slog.NewTextHandler(&records, &slog.HandlerOptions{Level: slog.LevelError})))
+	t.Cleanup(func() { SetLogger(old) })
 	return &records
 }
 

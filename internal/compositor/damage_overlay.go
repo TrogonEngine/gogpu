@@ -3,7 +3,6 @@ package compositor
 import (
 	"image"
 	"image/color"
-	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -278,7 +277,7 @@ func (o *DamageDebugOverlay) renderBuiltIn(ctx gpucontext.DebugOverlayContext) {
 	if o.OverlayPipeline == nil || !o.Inited {
 		p, err := InitOverlayPipeline(o.Device, o.SurfaceFormat, "Damage", OverlayShaderSource)
 		if err != nil {
-			slog.Error("gogpu: damage overlay pipeline init failed", "err", err)
+			logger().Error("gogpu: damage overlay pipeline init failed", "err", err)
 			return
 		}
 		o.OverlayPipeline = p
@@ -373,7 +372,7 @@ func (o *DamageDebugOverlay) logDamage(snapshots []gpucontext.DamageSourceSnapsh
 		return
 	}
 
-	slog.Debug("gogpu: damage",
+	logger().Debug("gogpu: damage",
 		"frame", frameNumber,
 		"sources", activeSources,
 		"total_rects", totalRects,
@@ -401,6 +400,6 @@ func (o *DamageDebugOverlay) logDamage(snapshots []gpucontext.DamageSourceSnapsh
 				attrs = append(attrs, "reason", snap.Reason.Detail)
 			}
 		}
-		slog.Debug("gogpu: damage source", attrs...)
+		logger().Debug("gogpu: damage source", attrs...)
 	}
 }

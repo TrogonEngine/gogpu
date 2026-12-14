@@ -2,7 +2,6 @@ package gogpu
 
 import (
 	"fmt"
-	"log/slog"
 	"unsafe"
 
 	"github.com/gogpu/gogpu/gmath"
@@ -297,14 +296,14 @@ func (c *Context) CommandEncoder() *wgpu.CommandEncoder {
 	}
 	encoder, err := ws.ensureFrameEncoder()
 	if err != nil {
-		slog.Error("gogpu: shared frame encoder unavailable", "err", err)
+		slogger().Error("gogpu: shared frame encoder unavailable", "err", err)
 		return nil
 	}
 	// A textured-quad run may keep its render pass open for batching. Close it
 	// before lending the encoder to an external renderer so its pass can be
 	// recorded in the exact call-order position requested by the caller.
 	if err := ws.endTexturedQuadPass(); err != nil {
-		slog.Error("gogpu: shared frame encoder unavailable after textured quad pass", "err", err)
+		slogger().Error("gogpu: shared frame encoder unavailable after textured quad pass", "err", err)
 		return nil
 	}
 	// Deferred clears must precede every externally recorded pass. Flushing
@@ -334,7 +333,7 @@ func (c *Context) PresentTexture(tex any) error {
 		return fmt.Errorf("gogpu: PresentTexture called with nil *Texture")
 	}
 	ws := c.activeSurface()
-	slog.Debug("gogpu: PresentTexture",
+	slogger().Debug("gogpu: PresentTexture",
 		"texW", t.width, "texH", t.height,
 		"surfaceW", ws.width, "surfaceH", ws.height,
 		"scale", c.scaleFactor,

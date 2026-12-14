@@ -2,7 +2,6 @@ package gogpu
 
 import (
 	"fmt"
-	"log/slog"
 	"sync"
 
 	"github.com/gogpu/gogpu/gpu/types"
@@ -89,7 +88,7 @@ func (w *Window) safeOnClose() bool {
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				slog.Warn("gogpu: panic in window close callback",
+				slogger().Warn("gogpu: panic in window close callback",
 					"windowID", w.id, "panic", r)
 				ok = false
 			}
@@ -389,7 +388,7 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 			ws.width = uint32(pw)  //nolint:gosec // G115: validated positive above
 			ws.height = uint32(ph) //nolint:gosec // G115: validated positive above
 			if cfgErr := ws.configure(a.renderer.device, a.renderer.adapter); cfgErr != nil {
-				slog.Warn("gogpu: failed to configure secondary surface", "err", cfgErr)
+				slogger().Warn("gogpu: failed to configure secondary surface", "err", cfgErr)
 			} else {
 				ws.state = SurfaceConfigured
 			}
