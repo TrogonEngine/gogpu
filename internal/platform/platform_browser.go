@@ -234,12 +234,11 @@ func (w *browserWindow) registerEventListeners(p *browserPlatform) {
 			Mods:     mods,
 		})
 		// Also generate EventChar for printable characters.
-		if keyStr := ev.Get("key").String(); len(keyStr) == 1 {
-			r := []rune(keyStr)
+		if r, ok := browserKeyText(ev.Get("key").String(), mods); ok {
 			p.enqueueEvent(Event{
 				WindowID: w.id,
 				Type:     EventChar,
-				Char:     r[0],
+				Char:     r,
 			})
 		}
 		return nil
@@ -295,7 +294,7 @@ func (w *browserWindow) registerEventListeners(p *browserPlatform) {
 		p.enqueueEvent(Event{
 			WindowID: w.id,
 			Type:     EventPointerEnter,
-			Pointer:  translatePointerEvent(ev, gpucontext.PointerMove),
+			Pointer:  translatePointerEvent(ev, gpucontext.PointerEnter),
 		})
 		return nil
 	})
@@ -305,7 +304,7 @@ func (w *browserWindow) registerEventListeners(p *browserPlatform) {
 		p.enqueueEvent(Event{
 			WindowID: w.id,
 			Type:     EventPointerLeave,
-			Pointer:  translatePointerEvent(ev, gpucontext.PointerMove),
+			Pointer:  translatePointerEvent(ev, gpucontext.PointerLeave),
 		})
 		return nil
 	})
@@ -546,8 +545,12 @@ func (w *browserWindow) Destroy() {
 // translateKeyEvent converts a JS KeyboardEvent to gpucontext Key + Modifiers.
 func translateKeyEvent(ev js.Value) (gpucontext.Key, gpucontext.Modifiers) {
 	code := ev.Get("code").String()
-	key := jsCodeToKey(code)
+	return jsCodeToKey(code), jsModifiers(ev)
+}
 
+// jsModifiers reads the modifier state of a JS KeyboardEvent or
+// PointerEvent.
+func jsModifiers(ev js.Value) gpucontext.Modifiers {
 	var mods gpucontext.Modifiers
 	if ev.Get("shiftKey").Bool() {
 		mods |= gpucontext.ModShift
@@ -561,15 +564,21 @@ func translateKeyEvent(ev js.Value) (gpucontext.Key, gpucontext.Modifiers) {
 	if ev.Get("metaKey").Bool() {
 		mods |= gpucontext.ModSuper
 	}
-	return key, mods
+	return mods
 }
 
 // translatePointerEvent converts a JS PointerEvent to gpucontext.PointerEvent.
 func translatePointerEvent(ev js.Value, eventType gpucontext.PointerEventType) gpucontext.PointerEvent {
 	pe := gpucontext.PointerEvent{
-		Type: eventType,
-		X:    ev.Get("offsetX").Float(),
-		Y:    ev.Get("offsetY").Float(),
+		Type:      eventType,
+		PointerID: ev.Get("pointerId").Int(),
+		IsPrimary: ev.Get("isPrimary").Bool(),
+		X:         ev.Get("offsetX").Float(),
+		Y:         ev.Get("offsetY").Float(),
+		Pressure:  float32(ev.Get("pressure").Float()),
+		Button:    jsPointerButton(ev.Get("button").Int(), eventType),
+		Buttons:   jsPointerButtons(ev.Get("buttons").Int()),
+		Modifiers: jsModifiers(ev),
 	}
 
 	// Pointer type.
@@ -582,20 +591,6 @@ func translatePointerEvent(ev js.Value, eventType gpucontext.PointerEventType) g
 		pe.PointerType = gpucontext.PointerTypeTouch
 	default:
 		pe.PointerType = gpucontext.PointerTypeMouse
-	}
-
-	// Mouse button.
-	switch ev.Get("button").Int() {
-	case 0:
-		pe.Button = gpucontext.ButtonLeft
-	case 1:
-		pe.Button = gpucontext.ButtonMiddle
-	case 2:
-		pe.Button = gpucontext.ButtonRight
-	case 3:
-		pe.Button = gpucontext.ButtonX1
-	case 4:
-		pe.Button = gpucontext.ButtonX2
 	}
 
 	// Movement delta for pointer lock.
