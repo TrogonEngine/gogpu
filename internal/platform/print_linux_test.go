@@ -223,7 +223,7 @@ func TestDBusSendCallWithFDsPassesDescriptor(t *testing.T) {
 	defer document.Close()
 	defer os.Remove(document.Name())
 
-	conn := &dbusConn{rw: client}
+	conn := &dbusConn{rw: client, unixFDs: true}
 	_, err = conn.sendCallWithFDs("dest", "/path", "iface", "Print", "h", []byte{0, 0, 0, 0}, []int{int(document.Fd())})
 	if err != nil {
 		t.Fatal(err)
