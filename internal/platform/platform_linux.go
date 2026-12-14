@@ -775,26 +775,26 @@ func (w *waylandPlatformWindow) RequestSize(width, height int) {
 // the compositor, and queues the EventResize a configure would, so the App
 // resizes the surface, calls OnResize and redraws. It reports whether it
 // queued one.
-func (wp *waylandWindow) requestSize(width, height int, tiled bool, apply func()) bool {
+func (w *waylandWindow) requestSize(width, height int, tiled bool, apply func()) bool {
 	if width <= 0 || height <= 0 {
 		return false
 	}
-	wp.eventMu.Lock()
-	if wp.maximized || wp.fullscreen || tiled {
-		wp.eventMu.Unlock()
+	w.eventMu.Lock()
+	if w.maximized || w.fullscreen || tiled {
+		w.eventMu.Unlock()
 		return false
 	}
-	changed := width != wp.width || height != wp.height
-	wp.width = width
-	wp.height = height
-	wp.eventMu.Unlock()
+	changed := width != w.width || height != w.height
+	w.width = width
+	w.height = height
+	w.eventMu.Unlock()
 
 	apply()
 	if !changed {
 		return false
 	}
 	// Same fields as the configure handler's resize (setupInputCallbacks).
-	wp.queueEvent(Event{
+	w.queueEvent(Event{
 		Type:           EventResize,
 		Width:          width,
 		Height:         height,
