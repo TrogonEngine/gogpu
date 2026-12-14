@@ -222,3 +222,37 @@ func TestXdndDropDeliversPaths(t *testing.T) {
 		t.Errorf("drag state after the drop = %+v, want reset", w.xdndState)
 	}
 }
+
+// TestXdndEnterReportsTheFirstPosition: XdndEnter carries no position, so
+// the App sees the drag enter with the first XdndPosition, at that position,
+// and later positions as moves. A previous drag's position never leaks into
+// the next drag's enter.
+func TestXdndEnterReportsTheFirstPosition(t *testing.T) {
+	f := &fakeXdndConn{}
+	p, _ := newXdndTestPlatform(f)
+
+	for drag, pos := range [][2]int16{{30, 40}, {300, 400}} {
+		if got := p.xdndEnter(p.xdnd.TextURIList); got.Type != EventTypeNone {
+			t.Errorf("drag %d: XdndEnter reported %+v before any position", drag, got)
+		}
+		f.translateX, f.translateY = pos[0], pos[1]
+		want := PlatformEvent{Type: EventTypeDragEnter, DragX: float64(pos[0]), DragY: float64(pos[1])}
+		if got := p.xdndPosition(1000, 1000); !reflect.DeepEqual(got, want) {
+			t.Errorf("drag %d: first XdndPosition reported %+v, want %+v", drag, got, want)
+		}
+		f.translateX, f.translateY = pos[0]+5, pos[1]+6
+		want = PlatformEvent{Type: EventTypeDragMove, DragX: float64(pos[0] + 5), DragY: float64(pos[1] + 6)}
+		if got := p.xdndPosition(1005, 1006); !reflect.DeepEqual(got, want) {
+			t.Errorf("drag %d: second XdndPosition reported %+v, want %+v", drag, got, want)
+		}
+		if got := p.xdndLeave(); got.Type != EventTypeDragLeave {
+			t.Errorf("drag %d: XdndLeave reported %+v, want a drag leave", drag, got)
+		}
+	}
+
+	// A drag that leaves before any position was never shown to the App.
+	p.xdndEnter(p.xdnd.TextURIList)
+	if got := p.xdndLeave(); got.Type != EventTypeNone {
+		t.Errorf("XdndLeave before any position reported %+v, want nothing", got)
+	}
+}

@@ -7,7 +7,8 @@
 //
 // Protocol flow (target perspective):
 //  1. Source sends XdndEnter → we store source window and supported MIME types
-//  2. Source sends XdndPosition → we reply with XdndStatus (accept/reject)
+//  2. Source sends XdndPosition → we reply with XdndStatus (accept/reject);
+//     the first one queues EventTypeDragEnter, later ones EventTypeDragMove
 //  3. Source sends XdndDrop → we request data via ConvertSelection
 //  4. We receive SelectionNotify → parse file:// URIs → queue EventTypeDragDrop
 //  5. We send XdndFinished to source
@@ -81,6 +82,7 @@ type xdndState struct {
 	lastX        float64    // last position (physical pixels)
 	lastY        float64    // last position (physical pixels)
 	dropPending  bool       // waiting for SelectionNotify after XdndDrop
+	entered      bool       // the App was sent EventTypeDragEnter for this drag
 }
 
 // internXdndAtoms interns all XDND atoms.
@@ -187,10 +189,11 @@ func (p *Platform) handleXdndClientMessage(w *x11Window, e *ClientMessageEvent) 
 // data[0] = source window, data[1] = version (bits 24-31) | more-types flag (bit 0),
 // data[2-4] = first 3 MIME type atoms (or 0 if more-types flag is set).
 func (p *Platform) handleXdndEnter(w *x11Window, data [5]uint32) PlatformEvent {
-	w.xdndState.sourceWindow = ResourceID(data[0])
-	w.xdndState.version = (data[1] >> 24) & 0xFF
-	w.xdndState.hasURIList = false
-	w.xdndState.dropPending = false
+	// A new drag: nothing of a previous one carries over.
+	w.xdndState = xdndState{
+		sourceWindow: ResourceID(data[0]),
+		version:      (data[1] >> 24) & 0xFF,
+	}
 
 	moreTypes := (data[1] & 1) != 0
 
@@ -207,15 +210,9 @@ func (p *Platform) handleXdndEnter(w *x11Window, data [5]uint32) PlatformEvent {
 		}
 	}
 
-	if !w.xdndState.hasURIList {
-		// Nothing we can take: the App does not see this drag at all.
-		return PlatformEvent{Type: EventTypeNone}
-	}
-	return PlatformEvent{
-		Type:  EventTypeDragEnter,
-		DragX: w.xdndState.lastX,
-		DragY: w.xdndState.lastY,
-	}
+	// XdndEnter carries no position: the App sees the drag enter with the
+	// first XdndPosition.
+	return PlatformEvent{Type: EventTypeNone}
 }
 
 // handleXdndPosition processes the XdndPosition message and sends XdndStatus reply.
@@ -244,9 +241,18 @@ func (p *Platform) handleXdndPosition(w *x11Window, data [5]uint32) PlatformEven
 	accept := w.xdndState.hasURIList
 	p.sendXdndStatus(w, accept)
 	if !accept {
+		// Nothing we can take: the App does not see this drag at all.
 		return PlatformEvent{Type: EventTypeNone}
 	}
 
+	if !w.xdndState.entered {
+		w.xdndState.entered = true
+		return PlatformEvent{
+			Type:  EventTypeDragEnter,
+			DragX: x,
+			DragY: y,
+		}
+	}
 	return PlatformEvent{
 		Type:  EventTypeDragMove,
 		DragX: x,
@@ -291,7 +297,7 @@ func (p *Platform) handleXdndDrop(w *x11Window, data [5]uint32) PlatformEvent {
 
 // handleXdndLeave processes the XdndLeave message.
 func (p *Platform) handleXdndLeave(w *x11Window) PlatformEvent {
-	seen := w.xdndState.hasURIList
+	seen := w.xdndState.entered
 	w.xdndState = xdndState{} // reset
 	if !seen {
 		return PlatformEvent{Type: EventTypeNone}
@@ -301,10 +307,14 @@ func (p *Platform) handleXdndLeave(w *x11Window) PlatformEvent {
 
 // endXdndWithoutDrop ends a drop that could not deliver any paths: it tells
 // the source the drop was refused (XdndFinished, as the protocol requires),
-// resets the drag, and reports a leave so the App sees the drag end.
+// resets the drag, and reports a leave so the App sees the drag it entered end.
 func (p *Platform) endXdndWithoutDrop(w *x11Window) PlatformEvent {
 	p.sendXdndFinished(w, false)
+	seen := w.xdndState.entered
 	w.xdndState = xdndState{}
+	if !seen {
+		return PlatformEvent{Type: EventTypeNone}
+	}
 	return PlatformEvent{Type: EventTypeDragLeave}
 }
 
