@@ -334,7 +334,6 @@ func platformPlay(s SystemSound) {
 }
 
 func playNamed(s SystemSound) {
-
 	name := darwinSoundName(s)
 	nsStr, err := darwinCreateNSString(name)
 	if err != nil {
@@ -381,7 +380,6 @@ func platformPlayFile(path string) error {
 }
 
 func playFile(path string) error {
-
 	nsStr, err := darwinCreateNSString(path)
 	if err != nil {
 		return fmt.Errorf("sound: failed to create NSString for path: %w", err)
