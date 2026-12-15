@@ -68,7 +68,7 @@ func TestDisplayServer(t *testing.T) {
 		t.Error("fullscreen on a monitor that isn't there succeeded")
 	}
 	if got := manager.(KeyLabeler).KeyLabel(gpucontext.KeyEscape); got != "" {
-		t.Errorf("Escape is labelled %q", got)
+		t.Errorf("Escape is labeled %q", got)
 	}
-	t.Logf("W is labelled %q", manager.(KeyLabeler).KeyLabel(gpucontext.KeyW))
+	t.Logf("W is labeled %q", manager.(KeyLabeler).KeyLabel(gpucontext.KeyW))
 }
