@@ -16,7 +16,7 @@ package wayland
 // Uses the same C-compatible interface descriptor pattern as libwayland_cursor_shape.go.
 
 import (
-	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -47,12 +47,16 @@ var clipboardInterfaces struct {
 
 	// Method arrays (indexed by opcode)
 	managerMethods [2]cWlMessage // create_data_source, get_data_device
-	sourceMethods  [2]cWlMessage // offer, destroy
+	sourceMethods  [3]cWlMessage // offer, destroy, set_actions (v3)
 	offerMethods   [5]cWlMessage // accept, receive, destroy, finish (v3), set_actions (v3)
 	deviceMethods  [3]cWlMessage // start_drag, set_selection, release
 
 	// Event arrays
-	sourceEvents [3]cWlMessage // target, send, canceled
+	// target, send, canceled, then the v3 drag-and-drop events
+	// dnd_drop_performed, dnd_finished and action. A data source bound at v3
+	// receives all six; an event past EventCount is a fatal display error in
+	// libwayland, so they must all be declared even where they are ignored.
+	sourceEvents [6]cWlMessage
 	offerEvents  [3]cWlMessage // offer, source_actions (v3), action (v3)
 	deviceEvents [6]cWlMessage // data_offer, enter, leave, motion, drop, selection
 
@@ -95,6 +99,8 @@ func initClipboardInterfaces() {
 		clipboardInterfaces.sourceMethods[0] = cWlMessage{cstr("offer\x00"), cstr("s\x00"), nt}
 		// opcode 1: destroy(), signature ""
 		clipboardInterfaces.sourceMethods[1] = cWlMessage{cstr("destroy\x00"), cstr("\x00"), nt}
+		// opcode 2 (v3): set_actions(dnd_actions: uint), signature "3u"
+		clipboardInterfaces.sourceMethods[2] = cWlMessage{cstr("set_actions\x00"), cstr("3u\x00"), nt}
 
 		// wl_data_source events
 		// event 0: target(mime_type: string?), signature "?s"
@@ -103,14 +109,20 @@ func initClipboardInterfaces() {
 		clipboardInterfaces.sourceEvents[1] = cWlMessage{cstr("send\x00"), cstr("sh\x00"), nt}
 		// event 2: source ownership revoked, signature ""
 		clipboardInterfaces.sourceEvents[2] = cWlMessage{cstr("cancelled\x00"), cstr("\x00"), nt} //nolint:misspell // Wayland protocol event name
+		// event 3 (v3): dnd_drop_performed, signature "3"
+		clipboardInterfaces.sourceEvents[3] = cWlMessage{cstr("dnd_drop_performed\x00"), cstr("3\x00"), nt}
+		// event 4 (v3): dnd_finished, signature "3"
+		clipboardInterfaces.sourceEvents[4] = cWlMessage{cstr("dnd_finished\x00"), cstr("3\x00"), nt}
+		// event 5 (v3): action(dnd_action: uint), signature "3u"
+		clipboardInterfaces.sourceEvents[5] = cWlMessage{cstr("action\x00"), cstr("3u\x00"), nt}
 
 		// wl_data_source interface
 		clipboardInterfaces.source = cWlInterface{
 			Name:        cstr("wl_data_source\x00"),
 			Version:     3,
-			MethodCount: 2,
+			MethodCount: int32(len(clipboardInterfaces.sourceMethods)),
 			Methods:     uintptr(unsafe.Pointer(&clipboardInterfaces.sourceMethods[0])),
-			EventCount:  3,
+			EventCount:  int32(len(clipboardInterfaces.sourceEvents)),
 			Events:      uintptr(unsafe.Pointer(&clipboardInterfaces.sourceEvents[0])),
 		}
 
@@ -186,7 +198,7 @@ func initClipboardInterfaces() {
 // --- Listener arrays and callbacks ---
 
 var (
-	dataSourceListener  [3]uintptr // target, send, canceled
+	dataSourceListener  [6]uintptr // target, send, canceled, dnd_drop_performed, dnd_finished, action
 	dataDeviceListener  [6]uintptr // data_offer, enter, leave, motion, drop, selection
 	dataOfferListener   [3]uintptr // offer, source_actions (v3), action (v3)
 	clipboardListenOnce sync.Once
@@ -202,6 +214,11 @@ func initClipboardListeners() {
 		dataSourceListener[0] = ffi.NewCallback(dataSourceTargetCb)
 		dataSourceListener[1] = ffi.NewCallback(dataSourceSendCb)
 		dataSourceListener[2] = ffi.NewCallback(dataSourceCancelledCb)
+		// A selection source never gets the drag-and-drop events, but
+		// libwayland aborts on a NULL listener slot, so fill them all.
+		dataSourceListener[3] = ffi.NewCallback(dataSourceIgnoreCb)
+		dataSourceListener[4] = ffi.NewCallback(dataSourceIgnoreCb)
+		dataSourceListener[5] = ffi.NewCallback(dataSourceIgnoreActionCb)
 
 		// wl_data_device events (shared between clipboard and DnD)
 		dataDeviceListener[0] = ffi.NewCallback(dataDeviceDataOfferCb)
@@ -225,6 +242,13 @@ func initClipboardListeners() {
 func dataSourceTargetCb(data, source, mimeType uintptr) {
 	// No-op for clipboard (DnD only).
 }
+
+// dataSourceIgnoreCb: void(data, wl_data_source), for events a selection
+// source does not act on.
+func dataSourceIgnoreCb(data, source uintptr) {}
+
+// dataSourceIgnoreActionCb: void(data, wl_data_source, dnd_action).
+func dataSourceIgnoreActionCb(data, source, action uintptr) {}
 
 // dataSourceSendCb: void(data, wl_data_source, mime_type, fd)
 // Fired when another application requests our clipboard data.
@@ -292,13 +316,25 @@ func dataDeviceDataOfferCb(data, device, id uintptr) {
 	// in the subsequent selection event, or as DnD offer in enter event.
 	h.clipboardMu.Lock()
 	h.clipboardPendingOffer = id
-	h.clipboardOfferHasText = false
+	if h.offerMIMEs == nil {
+		h.offerMIMEs = make(map[uintptr]offerMIMEs)
+	}
+	h.offerMIMEs[id] = offerMIMEs{}
 	h.clipboardMu.Unlock()
+}
 
-	// Reset DnD MIME tracking for the new offer.
-	h.dndMu.Lock()
-	h.dndHasURIList = false
-	h.dndMu.Unlock()
+// offerMIMEs is what a wl_data_offer advertised.
+type offerMIMEs struct {
+	text    bool // text/plain or text/plain;charset=utf-8
+	uriList bool // text/uri-list
+}
+
+// takeOfferMIMEs returns what offer advertised and forgets it: each offer is
+// claimed once, by a selection or a drag-enter event. Must hold clipboardMu.
+func (h *LibwaylandHandle) takeOfferMIMEs(offer uintptr) offerMIMEs {
+	m := h.offerMIMEs[offer]
+	delete(h.offerMIMEs, offer)
+	return m
 }
 
 // dataDeviceEnterCb, dataDeviceLeaveCb, dataDeviceMotionCb, dataDeviceDropCb
@@ -331,8 +367,8 @@ func dataDeviceSelectionCb(data, device, id uintptr) {
 	}
 
 	h.clipboardOffer = id
-	// clipboardOfferHasText was set by the offer event callbacks
-	// that fire between data_offer and selection events.
+	// The offer events between data_offer and selection said what it holds.
+	h.clipboardOfferHasText = h.takeOfferMIMEs(id).text
 }
 
 // --- wl_data_offer callbacks ---
@@ -350,16 +386,19 @@ func dataOfferOfferCb(data, offer, mimeTypePtr uintptr) {
 	// Read C string using the purego address-dereference pattern to satisfy go vet.
 	// go vet forbids direct unsafe.Pointer(uintptr) but allows &local → *unsafe.Pointer.
 	mime := cstrToString(mimeTypePtr)
-	if mime == clipboardMIME || mime == "text/plain" {
-		h.clipboardMu.Lock()
-		h.clipboardOfferHasText = true
-		h.clipboardMu.Unlock()
+	h.clipboardMu.Lock()
+	defer h.clipboardMu.Unlock()
+	m, ok := h.offerMIMEs[offer]
+	if !ok {
+		return // an offer already claimed by a selection or drag
 	}
-	if mime == dndURIListMIME {
-		h.dndMu.Lock()
-		h.dndHasURIList = true
-		h.dndMu.Unlock()
+	switch mime {
+	case clipboardMIME, "text/plain":
+		m.text = true
+	case dndURIListMIME:
+		m.uriList = true
 	}
+	h.offerMIMEs[offer] = m
 }
 
 // cstrToString reads a null-terminated C string from a uintptr.
@@ -401,6 +440,7 @@ func (h *LibwaylandHandle) SetupClipboard(name, version uint32) error {
 		return fmt.Errorf("wayland: failed to bind wl_data_device_manager: %w", err)
 	}
 	h.clipboardMgr = mgr
+	h.clipboardMgrVersion = v
 
 	// Create wl_data_device for the seat.
 	// get_data_device: opcode 1, signature "no" (new_id<wl_data_device>, object<wl_seat>)
@@ -484,7 +524,7 @@ func (h *LibwaylandHandle) ClipboardWrite(text string) error {
 
 	// set_selection: opcode 1 on wl_data_device, signature "?ou"
 	// Args: source (object), serial (uint)
-	serial := h.pointerEnterSerial
+	serial := h.selectionSerial()
 	h.marshalVoid(h.clipboardDevice, 1, source, uintptr(serial))
 
 	// Flush to ensure the compositor receives our selection
@@ -550,8 +590,7 @@ func (h *LibwaylandHandle) ClipboardRead() (string, error) {
 	syscall.Close(writeFD)
 
 	// Read from pipe with timeout (data source writes then closes its end)
-	text, err := readPipeWithTimeout(readFD, 5*time.Second)
-	syscall.Close(readFD)
+	text, err := readPipeWithTimeout(readFD, 5*time.Second) // closes readFD
 	if err != nil {
 		return "", fmt.Errorf("wayland: clipboard read failed: %w", err)
 	}
@@ -592,6 +631,15 @@ func (h *LibwaylandHandle) DestroyClipboard() {
 	}
 }
 
+// selectionSerial is the serial set_selection carries: the latest user
+// input's, or the pointer-enter serial before any input arrived.
+func (h *LibwaylandHandle) selectionSerial() uint32 {
+	if s := h.inputSerial.Load(); s != 0 {
+		return s
+	}
+	return h.pointerEnterSerial
+}
+
 // HasClipboard returns true if the clipboard subsystem was initialized.
 func (h *LibwaylandHandle) HasClipboard() bool {
 	return h.clipboardMgr != 0 && h.clipboardDevice != 0
@@ -599,34 +647,26 @@ func (h *LibwaylandHandle) HasClipboard() bool {
 
 // --- Helpers ---
 
-// readPipeWithTimeout reads all data from a file descriptor until EOF or timeout.
-// Uses a goroutine with a timer since SetReadDeadline doesn't work on pipes.
+// readPipeWithTimeout reads fd until EOF or timeout, and closes it: the fd
+// belongs to the returned *os.File from the start, so nothing else may close
+// it (a second close could hit an unrelated file that reused the number).
+// The fd is made non-blocking so the read deadline applies.
 func readPipeWithTimeout(fd int, timeout time.Duration) ([]byte, error) {
-	f := os.NewFile(uintptr(fd), "clipboard-read")
+	if err := syscall.SetNonblock(fd, true); err != nil {
+		syscall.Close(fd)
+		return nil, fmt.Errorf("set non-blocking: %w", err)
+	}
+	f := os.NewFile(uintptr(fd), "wayland-pipe-read")
 	if f == nil {
 		return nil, fmt.Errorf("invalid fd")
 	}
-	// Note: we do NOT close f here — the caller closes the raw fd.
-	// os.NewFile does not take ownership when used this way.
-
-	type result struct {
-		data []byte
-		err  error
+	defer f.Close()
+	if err := f.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return nil, err
 	}
-	done := make(chan result, 1)
-	go func() {
-		var buf bytes.Buffer
-		_, err := io.Copy(&buf, f)
-		done <- result{buf.Bytes(), err}
-	}()
-
-	select {
-	case r := <-done:
-		return r.data, r.err
-	case <-time.After(timeout):
-		// Close the file to unblock the reading goroutine.
-		// This is safe — the goroutine will get an error and exit.
-		f.Close()
+	data, err := io.ReadAll(f)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
 		return nil, fmt.Errorf("timeout after %v", timeout)
 	}
+	return data, err
 }

@@ -14,6 +14,7 @@ package wayland
 import (
 	"log/slog"
 	"sync"
+	"syscall"
 	"unsafe"
 
 	"github.com/trogonengine/goffi/ffi"
@@ -35,6 +36,8 @@ type InputCallbacks struct {
 	OnPointerAxisNotches func(axis uint32, notches float64)
 
 	// Keyboard events
+	// OnKeyboardKeymap's fd is valid only during the call: it is closed
+	// afterwards, so map or read it before returning.
 	OnKeyboardKeymap    func(format uint32, fd int, size uint32)
 	OnKeyboardEnter     func(serial uint32, keys []uint32)
 	OnKeyboardLeave     func(serial uint32)
@@ -62,6 +65,10 @@ type InputCallbacks struct {
 
 	// Configure event from xdg_toplevel (width, height, activated state)
 	OnConfigure func(width, height int32, activated bool)
+
+	// OnToplevelState reports the maximized and fullscreen states of each
+	// xdg_toplevel.configure, just before OnConfigure.
+	OnToplevelState func(maximized, fullscreen bool)
 }
 
 // Input-related fields are added to LibwaylandHandle via composition in the
@@ -359,7 +366,11 @@ func inputPointerMotionCb(data, pointer, time, sxFixed, syFixed uintptr) {
 // inputPointerButtonCb: void(data, wl_pointer, serial, time, button, state)
 func inputPointerButtonCb(data, pointer, serial, time, button, state uintptr) {
 	h := inputCallbackHandle
-	if h == nil || h.inputCallbacks == nil {
+	if h == nil {
+		return
+	}
+	h.inputSerial.Store(uint32(serial))
+	if h.inputCallbacks == nil {
 		return
 	}
 	if h.inputCallbacks.OnPointerButton != nil {
@@ -423,7 +434,9 @@ func initInputKeyboardListeners() {
 }
 
 // inputKeyboardKeymapCb: void(data, wl_keyboard, format, fd, size)
+// The client owns the keymap fd and must close it, whatever happens to it.
 func inputKeyboardKeymapCb(data, keyboard, format, fd, size uintptr) {
+	defer syscall.Close(int(fd))
 	h := inputCallbackHandle
 	if h == nil || h.inputCallbacks == nil {
 		return
@@ -438,7 +451,11 @@ func inputKeyboardKeymapCb(data, keyboard, format, fd, size uintptr) {
 // For simplicity, pass empty keys (full XKB integration is a future task).
 func inputKeyboardEnterCb(data, keyboard, serial, surface, keys uintptr) {
 	h := inputCallbackHandle
-	if h == nil || h.inputCallbacks == nil {
+	if h == nil {
+		return
+	}
+	h.inputSerial.Store(uint32(serial))
+	if h.inputCallbacks == nil {
 		return
 	}
 	// Only handle events for our main surface
@@ -464,7 +481,11 @@ func inputKeyboardLeaveCb(data, keyboard, serial, surface uintptr) {
 // inputKeyboardKeyCb: void(data, wl_keyboard, serial, time, key, state)
 func inputKeyboardKeyCb(data, keyboard, serial, time, key, state uintptr) {
 	h := inputCallbackHandle
-	if h == nil || h.inputCallbacks == nil {
+	if h == nil {
+		return
+	}
+	h.inputSerial.Store(uint32(serial))
+	if h.inputCallbacks == nil {
 		return
 	}
 	if h.inputCallbacks.OnKeyboardKey != nil {
@@ -516,7 +537,11 @@ func initInputTouchListeners() {
 // inputTouchDownCb: void(data, wl_touch, serial, time, surface, id, x_fixed, y_fixed)
 func inputTouchDownCb(data, touch, serial, time, surface, id, xFixed, yFixed uintptr) {
 	h := inputCallbackHandle
-	if h == nil || h.inputCallbacks == nil {
+	if h == nil {
+		return
+	}
+	h.inputSerial.Store(uint32(serial))
+	if h.inputCallbacks == nil {
 		return
 	}
 	if surface != h.surface {
@@ -596,12 +621,12 @@ func inputToplevelConfigureCb(data, toplevel, width, height, states uintptr) {
 
 	// Parse states array for maximized (1), fullscreen (2), and activated (4).
 	// wl_array layout on 64-bit: { uint64 size, uint64 alloc, uintptr data }
-	var activated bool
+	var activated, maximized, fullscreen bool
 	if states != 0 {
-		activated = wlArrayContainsUint32(states, 4) // xdg_toplevel_state::activated
+		activated = wlArrayContainsUint32(states, 4)  // xdg_toplevel_state::activated
+		maximized = wlArrayContainsUint32(states, 1)  // xdg_toplevel_state::maximized
+		fullscreen = wlArrayContainsUint32(states, 2) // xdg_toplevel_state::fullscreen
 		if h.csdActive {
-			maximized := wlArrayContainsUint32(states, 1)  // xdg_toplevel_state::maximized
-			fullscreen := wlArrayContainsUint32(states, 2) // xdg_toplevel_state::fullscreen
 			stateChanged := false
 			if h.csdState.Maximized != maximized {
 				h.csdState.Maximized = maximized
@@ -636,6 +661,9 @@ func inputToplevelConfigureCb(data, toplevel, width, height, states uintptr) {
 		h.configuredH = int(int32(height))
 	}
 
+	if h.inputCallbacks.OnToplevelState != nil {
+		h.inputCallbacks.OnToplevelState(maximized, fullscreen)
+	}
 	if h.inputCallbacks.OnConfigure != nil {
 		h.inputCallbacks.OnConfigure(int32(width), int32(height), activated)
 	}
