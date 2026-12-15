@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -231,6 +232,9 @@ const (
 
 	// GetDpiForMonitor type
 	mdtEffectiveDpi = 0 // MDT_EFFECTIVE_DPI
+
+	// A setting of the system or of the person has changed
+	wmSettingChange = 0x001A // WM_SETTINGCHANGE
 
 	// Focus messages
 	wmSetFocus    = 0x0007 // WM_SETFOCUS
@@ -669,6 +673,9 @@ type windowsPlatform struct {
 	// Qt6/GTK4/SDL3/winit all use this pattern.
 	// Ring buffer (ADR-031): fixed capacity, zero allocs, drops oldest on overflow.
 	events *eventqueue.Queue[Event]
+
+	// textPercent is the text size of the system, see updateTextSize.
+	textPercent atomic.Uint32
 
 	// Menu state — implementation in menu_windows.go.
 	// menuMu guards pendingMenu; applyMenu reads on the OS message thread.
@@ -1350,6 +1357,7 @@ var _ PlatformManager = (*windowsPlatform)(nil)
 
 // Init implements PlatformManager.Init — process-level initialization only.
 func (p *windowsPlatform) Init() error {
+	p.updateTextSize()
 	return p.initProcess()
 }
 
@@ -1663,8 +1671,20 @@ func (p *windowsPlatform) SetCursor(cursorID int) {
 // DarkMode returns true if the system dark mode is active.
 // Reads AppsUseLightTheme from the Windows registry.
 func (p *windowsPlatform) DarkMode() bool {
-	keyPath, _ := windows.UTF16PtrFromString(`Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`)
-	valueName, _ := windows.UTF16PtrFromString("AppsUseLightTheme")
+	light, ok := userSetting(`Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`, "AppsUseLightTheme")
+	return ok && light == 0
+}
+
+// userSetting reads a number (REG_DWORD) of the current user in the registry.
+func userSetting(path, name string) (value uint32, ok bool) {
+	keyPath, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, false
+	}
+	valueName, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return 0, false
+	}
 
 	var key uintptr
 	ret, _, _ := procRegOpenKeyExW.Call(
@@ -1675,11 +1695,10 @@ func (p *windowsPlatform) DarkMode() bool {
 		uintptr(unsafe.Pointer(&key)),
 	)
 	if ret != 0 {
-		return false
+		return 0, false
 	}
 	defer procRegCloseKey.Call(key)
 
-	var value uint32
 	var valueSize uint32 = 4
 	var valueType uint32
 	ret, _, _ = procRegQueryValueExW.Call(
@@ -1690,11 +1709,7 @@ func (p *windowsPlatform) DarkMode() bool {
 		uintptr(unsafe.Pointer(&value)),
 		uintptr(unsafe.Pointer(&valueSize)),
 	)
-	if ret != 0 {
-		return false
-	}
-
-	return value == 0 // 0 = dark mode, 1 = light mode
+	return value, ret == 0 && valueType == windows.REG_DWORD && valueSize == 4
 }
 
 // ReduceMotion returns true if the user prefers reduced animation.
@@ -1736,10 +1751,33 @@ func (p *windowsPlatform) HighContrast() bool {
 	return hc.dwFlags&hcfHighContrastOn != 0
 }
 
-// FontScale returns font size preference multiplier.
-// On Windows, font scale is derived from the DPI scale factor.
+// FontScale returns the "Text size" of the accessibility settings. The scale
+// of the display is not in it.
 func (p *windowsPlatform) FontScale() float32 {
-	return float32(p.ScaleFactor())
+	if percent := p.textPercent.Load(); percent != 0 {
+		return float32(percent) / 100
+	}
+	return 1
+}
+
+// updateTextSize reads the text size, and asks for a redraw if it was another
+// one. Windows tells of a change with WM_SETTINGCHANGE. A window that
+// gets the focus looks as well, as its person may come from the settings.
+func (p *windowsPlatform) updateTextSize() {
+	percent, ok := userSetting(`Software\Microsoft\Accessibility`, "TextScaleFactor")
+	percent = textPercent(percent, ok)
+	if before := p.textPercent.Swap(percent); before != 0 && before != percent {
+		p.queueEvent(Event{Type: EventFontScaleChanged})
+	}
+}
+
+// textPercent returns the text size as the settings allow it. It is not in the
+// registry until somebody has changed it.
+func textPercent(percent uint32, ok bool) uint32 {
+	if !ok {
+		return 100
+	}
+	return min(max(percent, 100), 225)
 }
 
 // FontSmoothing returns the OS text anti-aliasing mode.
@@ -3020,7 +3058,11 @@ func wndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) uintptr 
 			return hitTestResultToWin32(result)
 		}
 
+	case wmSettingChange:
+		p.updateTextSize()
+
 	case wmSetFocus:
+		p.updateTextSize()
 		p.queueEvent(Event{Type: EventFocus, WindowID: w.id, Focused: true})
 		return 0
 

@@ -148,6 +148,8 @@ type waylandPlatform struct {
 	outputSubpixel    int32
 	hasOutputSubpixel bool
 
+	text *textScale // text size of the desktop, nil if the environment sets it
+
 	// Primary window for backward-compatible single-window API.
 	primary         *waylandWindow
 	primaryWindowID WindowID
@@ -186,6 +188,8 @@ type x11Platform struct {
 	// Secondary windows — each with its own independent X11 connection.
 	secondaries []*secondaryX11Conn
 	secondaryMu sync.RWMutex
+
+	text *textScale // text size of the desktop, nil if the environment sets it
 
 	// menu manages the D-Bus AppMenu server (com.canonical.dbusmenu).
 	// Nil-safe; all methods no-op when DBUS_SESSION_BUS_ADDRESS is absent.
@@ -235,6 +239,9 @@ func (p *x11Platform) Init() error {
 	p.inner = x11.NewPlatform()
 	p.wakeCh = make(chan struct{}, 1)
 	p.menu = newLinuxMenuState()
+	if _, ok := envFontScale(); !ok {
+		p.text = watchTextScale(p.WakeUp)
+	}
 	return nil
 }
 
@@ -360,6 +367,9 @@ func translateX11Event(event x11.PlatformEvent, inner *x11.Platform, windowID Wi
 // then — non-blocking, one at a time — each secondary window's independent
 // connection.
 func (p *x11Platform) PollEvents() Event {
+	if p.text.takeChange() {
+		return Event{Type: EventFontScaleChanged}
+	}
 	if e := translateX11Event(p.inner.PollEvents(), p.inner, p.primaryWindowID); e.Type != EventNone {
 		return e
 	}
@@ -485,13 +495,24 @@ func (p *x11Platform) ReduceMotion() bool { return detectReduceMotion() }
 // HighContrast returns true if high contrast mode is active.
 func (p *x11Platform) HighContrast() bool { return detectHighContrast() }
 
-// FontScale returns font size preference multiplier.
-func (p *x11Platform) FontScale() float32 { return detectFontScale() }
+// FontScale returns the text size of the desktop, without what the scale of
+// the display has of it already.
+func (p *x11Platform) FontScale() float32 {
+	if scale, ok := envFontScale(); ok {
+		return scale
+	}
+	xft := 0.
+	if p.inner != nil {
+		xft = p.inner.XftScale()
+	}
+	return float32(fontScaleX11(p.text.factor(), p.text.atStart(), xft))
+}
 
 func (p *x11Platform) SetAppName(name string) {}
 
 // Destroy closes all windows and releases resources.
 func (p *x11Platform) Destroy() {
+	p.text.close()
 	p.menu.close()
 	p.secondaryMu.Lock()
 	secs := p.secondaries
@@ -1010,6 +1031,9 @@ func (p *waylandPlatform) Init() error {
 		// p.primary.repeatFd stays -1 from constructor
 	} else {
 		p.primary.repeatFd = fd
+	}
+	if _, ok := envFontScale(); !ok {
+		p.text = watchTextScale(p.WakeUp)
 	}
 
 	return nil
@@ -2826,6 +2850,9 @@ func evdevKeycodeToRune(keycode uint32, shift, capsLock bool) rune {
 // Same architecture as X11 and Windows platforms: callbacks queue events,
 // PollEvents dequeues one at a time. Ring buffer (ADR-031).
 func (p *waylandPlatform) PollEvents() Event {
+	if p.text.takeChange() {
+		return Event{Type: EventFontScaleChanged}
+	}
 	w := p.primary
 
 	// First, drain queued events (from previous dispatch).
@@ -2970,11 +2997,18 @@ func (p *waylandPlatform) ReduceMotion() bool { return detectReduceMotion() }
 // HighContrast returns true if high contrast mode is active.
 func (p *waylandPlatform) HighContrast() bool { return detectHighContrast() }
 
-// FontScale returns font size preference multiplier.
-func (p *waylandPlatform) FontScale() float32 { return detectFontScale() }
+// FontScale returns the text size of the desktop. Compositors tell only the
+// scale of the display, without it.
+func (p *waylandPlatform) FontScale() float32 {
+	if scale, ok := envFontScale(); ok {
+		return scale
+	}
+	return float32(p.text.factor())
+}
 
 // Destroy closes the window and releases resources.
 func (p *waylandPlatform) Destroy() {
+	p.text.close() // it writes to the wakeup pipe
 	p.menu.close()
 
 	p.mu.Lock()
