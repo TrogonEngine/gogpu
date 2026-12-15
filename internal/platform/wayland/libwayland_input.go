@@ -17,7 +17,7 @@ import (
 	"syscall"
 	"unsafe"
 
-	"github.com/go-webgpu/goffi/ffi"
+	"github.com/trogonengine/goffi/ffi"
 )
 
 // InputCallbacks holds Go-side callbacks for input events.

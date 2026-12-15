@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"syscall/js"
 
-	"github.com/gogpu/gogpu/internal/platform/eventqueue"
 	"github.com/gogpu/gpucontext"
+	"github.com/trogonengine/platform/internal/platform/eventqueue"
 )
 
 // browserPlatform implements PlatformManager for browser/WASM.
@@ -234,12 +234,11 @@ func (w *browserWindow) registerEventListeners(p *browserPlatform) {
 			Mods:     mods,
 		})
 		// Also generate EventChar for printable characters.
-		if keyStr := ev.Get("key").String(); len(keyStr) == 1 {
-			r := []rune(keyStr)
+		if r, ok := browserKeyText(ev.Get("key").String(), mods); ok {
 			p.enqueueEvent(Event{
 				WindowID: w.id,
 				Type:     EventChar,
-				Char:     r[0],
+				Char:     r,
 			})
 		}
 		return nil
@@ -257,6 +256,17 @@ func (w *browserWindow) registerEventListeners(p *browserPlatform) {
 		})
 		return nil
 	})
+
+	// Keyboard focus. The canvas loses it with the tab, the browser window
+	// or another element of the page.
+	focus := func(focused bool) func(js.Value, []js.Value) any {
+		return func(js.Value, []js.Value) any {
+			p.enqueueEvent(Event{WindowID: w.id, Type: EventFocus, Focused: focused})
+			return nil
+		}
+	}
+	w.addEventListener(w.canvas, "focus", focus(true))
+	w.addEventListener(w.canvas, "blur", focus(false))
 
 	// Pointer events (mouse + touch unified).
 	w.addEventListener(w.canvas, "pointerdown", func(_ js.Value, args []js.Value) any {
@@ -295,7 +305,7 @@ func (w *browserWindow) registerEventListeners(p *browserPlatform) {
 		p.enqueueEvent(Event{
 			WindowID: w.id,
 			Type:     EventPointerEnter,
-			Pointer:  translatePointerEvent(ev, gpucontext.PointerMove),
+			Pointer:  translatePointerEvent(ev, gpucontext.PointerEnter),
 		})
 		return nil
 	})
@@ -305,7 +315,7 @@ func (w *browserWindow) registerEventListeners(p *browserPlatform) {
 		p.enqueueEvent(Event{
 			WindowID: w.id,
 			Type:     EventPointerLeave,
-			Pointer:  translatePointerEvent(ev, gpucontext.PointerMove),
+			Pointer:  translatePointerEvent(ev, gpucontext.PointerLeave),
 		})
 		return nil
 	})
@@ -490,8 +500,9 @@ func (w *browserWindow) Close() {
 	w.platform.WakeUp()
 }
 
-// Show is a no-op on browser -- the canvas is always visible.
-func (w *browserWindow) Show() {}
+// Show takes the keyboard focus, which a canvas does not get by itself. The
+// canvas is always visible.
+func (w *browserWindow) Show() { w.canvas.Call("focus") }
 
 // Hide is a no-op on browser — the canvas is always visible.
 func (w *browserWindow) Hide() {}
@@ -502,11 +513,37 @@ func (w *browserWindow) SetPosition(_, _ int) {}
 // SyncFrame is a no-op — browser compositing is handled by requestAnimationFrame.
 func (w *browserWindow) SyncFrame() {}
 
-// SetCursorMode is a no-op on browser (pointer lock requires Pointer Lock API).
-func (w *browserWindow) SetCursorMode(_ int) {}
+// SetCursorMode locks the pointer to the canvas with the Pointer Lock API,
+// or releases it. Confined mode has no browser API and leaves it free.
+//
+// The browser grants a lock later, and only if the page had a user gesture;
+// CursorMode tells whether it did. It also ends a lock by itself when the
+// player presses Escape or the tab loses focus.
+func (w *browserWindow) SetCursorMode(mode int) {
+	if gpucontext.CursorMode(mode) == gpucontext.CursorModeLocked {
+		// The refusal is a rejected promise, or undefined in browsers that
+		// only fire pointerlockerror.
+		if p := w.canvas.Call("requestPointerLock"); p.Type() == js.TypeObject {
+			p.Call("catch", js.Global().Get("Function").New())
+		}
+		return
+	}
+	if w.pointerLocked() {
+		js.Global().Get("document").Call("exitPointerLock")
+	}
+}
 
-// CursorMode returns 0 (normal mode).
-func (w *browserWindow) CursorMode() int { return 0 }
+// CursorMode returns the locked mode while the browser holds the lock.
+func (w *browserWindow) CursorMode() int {
+	if w.pointerLocked() {
+		return int(gpucontext.CursorModeLocked)
+	}
+	return int(gpucontext.CursorModeNormal)
+}
+
+func (w *browserWindow) pointerLocked() bool {
+	return js.Global().Get("document").Get("pointerLockElement").Equal(w.canvas)
+}
 
 // SetModalFrameCallback is a no-op — browser has no modal resize loops.
 func (w *browserWindow) SetModalFrameCallback(_ func()) {}
@@ -546,8 +583,12 @@ func (w *browserWindow) Destroy() {
 // translateKeyEvent converts a JS KeyboardEvent to gpucontext Key + Modifiers.
 func translateKeyEvent(ev js.Value) (gpucontext.Key, gpucontext.Modifiers) {
 	code := ev.Get("code").String()
-	key := jsCodeToKey(code)
+	return jsCodeToKey(code), jsModifiers(ev)
+}
 
+// jsModifiers reads the modifier state of a JS KeyboardEvent or
+// PointerEvent.
+func jsModifiers(ev js.Value) gpucontext.Modifiers {
 	var mods gpucontext.Modifiers
 	if ev.Get("shiftKey").Bool() {
 		mods |= gpucontext.ModShift
@@ -561,15 +602,21 @@ func translateKeyEvent(ev js.Value) (gpucontext.Key, gpucontext.Modifiers) {
 	if ev.Get("metaKey").Bool() {
 		mods |= gpucontext.ModSuper
 	}
-	return key, mods
+	return mods
 }
 
 // translatePointerEvent converts a JS PointerEvent to gpucontext.PointerEvent.
 func translatePointerEvent(ev js.Value, eventType gpucontext.PointerEventType) gpucontext.PointerEvent {
 	pe := gpucontext.PointerEvent{
-		Type: eventType,
-		X:    ev.Get("offsetX").Float(),
-		Y:    ev.Get("offsetY").Float(),
+		Type:      eventType,
+		PointerID: ev.Get("pointerId").Int(),
+		IsPrimary: ev.Get("isPrimary").Bool(),
+		X:         ev.Get("offsetX").Float(),
+		Y:         ev.Get("offsetY").Float(),
+		Pressure:  float32(ev.Get("pressure").Float()),
+		Button:    jsPointerButton(ev.Get("button").Int(), eventType),
+		Buttons:   jsPointerButtons(ev.Get("buttons").Int()),
+		Modifiers: jsModifiers(ev),
 	}
 
 	// Pointer type.
@@ -582,20 +629,6 @@ func translatePointerEvent(ev js.Value, eventType gpucontext.PointerEventType) g
 		pe.PointerType = gpucontext.PointerTypeTouch
 	default:
 		pe.PointerType = gpucontext.PointerTypeMouse
-	}
-
-	// Mouse button.
-	switch ev.Get("button").Int() {
-	case 0:
-		pe.Button = gpucontext.ButtonLeft
-	case 1:
-		pe.Button = gpucontext.ButtonMiddle
-	case 2:
-		pe.Button = gpucontext.ButtonRight
-	case 3:
-		pe.Button = gpucontext.ButtonX1
-	case 4:
-		pe.Button = gpucontext.ButtonX2
 	}
 
 	// Movement delta for pointer lock.

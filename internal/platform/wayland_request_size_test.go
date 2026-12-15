@@ -6,7 +6,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/gogpu/gogpu/internal/platform/eventqueue"
+	"github.com/trogonengine/platform/internal/platform/eventqueue"
 )
 
 func drainEvents(q *eventqueue.Queue[Event]) []Event {

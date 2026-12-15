@@ -7,7 +7,7 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/go-webgpu/goffi/ffi"
+	"github.com/trogonengine/goffi/ffi"
 )
 
 // GoGPUView is a custom NSView subclass that overrides keyDown:, keyUp:,
@@ -397,13 +397,20 @@ func registerGoGPUViewTextInputMethods(cls Class) {
 	registerGoGPUViewUnmarkAndSubstringMethods(cls)
 }
 
+// nsRange is NSRange as a callback argument. The three-argument
+// setMarkedText: takes two of them by value, so they must be declared as
+// structs: on x86-64 the second range no longer fits in the one register left
+// and is passed whole on the stack, which flattened uintptr parameters would
+// read from the wrong places (R9 and the first stack word).
+type nsRange struct {
+	Location, Length uintptr
+}
+
 func registerGoGPUViewMarkedTextMethods(cls Class) {
-	// NSTextInputClient mutators. NSRange is two NSUInteger values in the
-	// Cocoa ABI, so the callback receives location/length pairs rather than
-	// a Go struct (goffi callbacks intentionally restrict struct arguments
-	// on arm64).
-	setMarkedTextIMP := ffi.NewCallback(func(self, sel, text, selectedLocation,
-		selectedLength, replacementLocation, replacementLength uintptr) uintptr {
+	// NSTextInputClient mutators.
+	setMarkedTextIMP := ffi.NewCallback(func(self, sel, text uintptr, selected, replacement nsRange) uintptr {
+		selectedLocation, selectedLength := selected.Location, selected.Length
+		replacementLocation, replacementLength := replacement.Location, replacement.Length
 		textID := ID(text)
 		if !isViewTextInputForwarding(self) {
 			if handler, ok := getViewTextInputHandler(self); ok && handler.SetMarkedText != nil {

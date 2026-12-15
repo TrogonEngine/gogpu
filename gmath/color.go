@@ -25,16 +25,21 @@ func RGBA(r, g, b, a float32) Color {
 	return Color{R: r, G: g, B: b, A: a}
 }
 
-// Hex creates a color from a hex value (0xRRGGBB or 0xRRGGBBAA).
+// Hex creates an opaque color from a 0xRRGGBB value. Bits above the low 24
+// are ignored; use HexA for a value with alpha.
 func Hex(hex uint32) Color {
-	if hex <= 0xFFFFFF {
-		return Color{
-			R: float32((hex>>16)&0xFF) / 255,
-			G: float32((hex>>8)&0xFF) / 255,
-			B: float32(hex&0xFF) / 255,
-			A: 1,
-		}
+	return Color{
+		R: float32((hex>>16)&0xFF) / 255,
+		G: float32((hex>>8)&0xFF) / 255,
+		B: float32(hex&0xFF) / 255,
+		A: 1,
 	}
+}
+
+// HexA creates a color from a 0xRRGGBBAA value. It is separate from Hex
+// because the two layouts cannot be told apart by value: 0x00FF00FF is
+// opaque green as RRGGBBAA but magenta as RRGGBB.
+func HexA(hex uint32) Color {
 	return Color{
 		R: float32((hex>>24)&0xFF) / 255,
 		G: float32((hex>>16)&0xFF) / 255,

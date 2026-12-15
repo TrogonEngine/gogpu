@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gogpu/gogpu/internal/platform"
+	"github.com/trogonengine/platform/internal/platform"
 )
 
 // hiddenWaylandManager is a platform manager for a window the compositor
