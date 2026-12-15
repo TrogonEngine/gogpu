@@ -1445,20 +1445,6 @@ func (a *App) renderFrameGPU(frames []windowFrame) {
 	a.renderer.pollSubmissions()
 }
 
-// rerenderOutdated draws a window once more after its present was outdated, and
-// asks for another frame if this one was not shown either.
-func (a *App) rerenderOutdated(ws *RenderTarget, onDraw func(*Context)) {
-	ws.prepareLazyAcquire()
-	onDraw(newContextForSurface(a.renderer, ws, ws.platWindow.ScaleFactor()))
-	owed := ws.acquireFailed // the re-render got no image
-	if ws.frameStarted {
-		owed = a.renderer.endFrameForSurface(ws)
-	}
-	if owed {
-		a.RequestRedraw()
-	}
-}
-
 func (a *App) syncFrameSurfaceSize(ws *RenderTarget, physW, physH int) {
 	// initRenderer may leave the surface unconfigured when PhysicalSize was 0.
 	if !ws.CanRender() && ws.platWindow != nil {
@@ -1476,6 +1462,20 @@ func (a *App) syncFrameSurfaceSize(ws *RenderTarget, physW, physH int) {
 	}
 	if ws.width != width || ws.height != height {
 		a.renderer.ResizeSurface(ws, physW, physH)
+	}
+}
+
+// rerenderOutdated draws a window once more after its present was outdated, and
+// asks for another frame if this one was not shown either.
+func (a *App) rerenderOutdated(ws *RenderTarget, onDraw func(*Context)) {
+	ws.prepareLazyAcquire()
+	onDraw(newContextForSurface(a.renderer, ws, ws.platWindow.ScaleFactor()))
+	owed := ws.acquireFailed // the re-render got no image
+	if ws.frameStarted {
+		owed = a.renderer.endFrameForSurface(ws)
+	}
+	if owed {
+		a.RequestRedraw()
 	}
 }
 
