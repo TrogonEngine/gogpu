@@ -14,17 +14,18 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/go-webgpu/goffi/ffi"
-	"github.com/go-webgpu/goffi/types"
-	"github.com/gogpu/gogpu/internal/platform/eventqueue"
-	xkbcommon "github.com/gogpu/gogpu/internal/platform/xkb"
 	"github.com/gogpu/gpucontext"
+	"github.com/trogonengine/goffi/ffi"
+	"github.com/trogonengine/goffi/types"
+	"github.com/trogonengine/platform/internal/platform/eventqueue"
+	xkbcommon "github.com/trogonengine/platform/internal/platform/xkb"
 )
 
 // Config holds configuration for creating a platform window.
 // This mirrors platform.Config to avoid import cycles.
 type Config struct {
 	Title       string
+	AppID       string // WM_CLASS instance and class; "" keeps "gogpu"/"GoGPU"
 	Width       int
 	Height      int
 	Resizable   bool
@@ -521,6 +522,17 @@ func (p *Platform) Init(config Config) error {
 	return nil
 }
 
+// WMClass returns the WM_CLASS instance and class names for an
+// application ID. Desktop shells match the class against a desktop
+// entry's StartupWMClass, so both carry the ID unchanged; an empty ID
+// keeps the historical "gogpu"/"GoGPU".
+func WMClass(appID string) (instance, class string) {
+	if appID == "" || appID == "gogpu" {
+		return "gogpu", "GoGPU"
+	}
+	return appID, appID
+}
+
 // applyWindowProperties sets all WM properties on a newly created window.
 // Fatal properties (title, protocols, class) return an error; the rest are non-fatal.
 func (p *Platform) applyWindowProperties(conn *Connection, window ResourceID, atoms *StandardAtoms, config Config) error {
@@ -530,7 +542,8 @@ func (p *Platform) applyWindowProperties(conn *Connection, window ResourceID, at
 	if err := conn.SetWMProtocols(window, atoms); err != nil {
 		return fmt.Errorf("x11: failed to set WM protocols: %w", err)
 	}
-	if err := conn.SetWMClass(window, "gogpu", "GoGPU"); err != nil {
+	instance, class := WMClass(config.AppID)
+	if err := conn.SetWMClass(window, instance, class); err != nil {
 		return fmt.Errorf("x11: failed to set WM class: %w", err)
 	}
 	_ = conn.SetWMPID(window, atoms)

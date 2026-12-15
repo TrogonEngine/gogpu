@@ -45,7 +45,7 @@ func TestPop_EmptyQueue(t *testing.T) {
 }
 
 func TestOverflow_DropsOldest(t *testing.T) {
-	q := New[testEvent](3)
+	q := NewWithLimit[testEvent](3, 3)
 
 	q.Push(testEvent{Type: 1, Data: "a"})
 	q.Push(testEvent{Type: 2, Data: "b"})
@@ -96,7 +96,7 @@ func TestLen_Accuracy(t *testing.T) {
 }
 
 func TestCapacity_One(t *testing.T) {
-	q := New[testEvent](1)
+	q := NewWithLimit[testEvent](1, 1)
 
 	q.Push(testEvent{Type: 1})
 	if q.Len() != 1 {
@@ -167,7 +167,7 @@ func TestZeroOutOnOverflow(t *testing.T) {
 	type ptrEvent struct {
 		Data *string
 	}
-	q := New[ptrEvent](2)
+	q := NewWithLimit[ptrEvent](2, 2)
 
 	s1, s2, s3 := "a", "b", "c"
 	q.Push(ptrEvent{Data: &s1})
@@ -324,7 +324,7 @@ func TestCoalesceLast_EmptyQueue(t *testing.T) {
 }
 
 func TestPushPop_MultipleOverflowCycles(t *testing.T) {
-	q := New[testEvent](3)
+	q := NewWithLimit[testEvent](3, 3)
 
 	// Push 10 events into a cap-3 queue — exercises multiple overflow cycles.
 	for i := range 10 {
@@ -360,5 +360,40 @@ func BenchmarkPushPop(b *testing.B) {
 	for range b.N {
 		q.Push(e)
 		q.Pop()
+	}
+}
+
+// A backlog larger than the initial capacity is kept whole: the queue grows
+// instead of dropping the oldest events.
+func TestOverflow_GrowsUpToLimit(t *testing.T) {
+	q := New[testEvent](4)
+	for i := range 1000 {
+		q.Push(testEvent{Type: i})
+	}
+	if q.Len() != 1000 {
+		t.Fatalf("Len() = %d; want 1000", q.Len())
+	}
+	for i := range 1000 {
+		if e, ok := q.Pop(); !ok || e.Type != i {
+			t.Fatalf("Pop() = %v, %v; want {Type:%d}, true", e, ok, i)
+		}
+	}
+}
+
+// Growing keeps the order of a queue whose contents wrap around the buffer.
+func TestGrow_KeepsOrderAfterWrapAround(t *testing.T) {
+	q := NewWithLimit[testEvent](4, 8)
+	for i := range 3 {
+		q.Push(testEvent{Type: i})
+	}
+	q.Pop()
+	q.Pop()
+	for i := 3; i < 10; i++ { // wraps, grows to 8
+		q.Push(testEvent{Type: i})
+	}
+	for i := 2; i < 10; i++ {
+		if e, ok := q.Pop(); !ok || e.Type != i {
+			t.Fatalf("Pop() = %v, %v; want {Type:%d}, true", e, ok, i)
+		}
 	}
 }

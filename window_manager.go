@@ -5,9 +5,9 @@ import (
 	"log/slog"
 	"sync"
 
-	"github.com/gogpu/gogpu/internal/platform"
 	"github.com/gogpu/gpucontext"
-	"github.com/gogpu/wgpu"
+	wgpu "github.com/trogonengine/gpu"
+	"github.com/trogonengine/platform/internal/platform"
 )
 
 // WindowID uniquely identifies a window within the application. Zero is invalid.
@@ -354,6 +354,7 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 	// Create platform window via PlatformManager.
 	platWindow, err := a.manager.CreateWindow(platform.Config{
 		Title:       config.Title,
+		AppID:       a.config.AppID, // one application, one ID for all its windows
 		Width:       config.Width,
 		Height:      config.Height,
 		Resizable:   config.Resizable,

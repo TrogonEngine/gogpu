@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gogpu/gogpu/internal/platform/eventqueue"
 	"github.com/gogpu/gpucontext"
+	"github.com/trogonengine/platform/internal/platform/eventqueue"
 )
 
 func TestHandleXITouchEventPrimaryTouchEndsPrimary(t *testing.T) {

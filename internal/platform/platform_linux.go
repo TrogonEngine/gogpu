@@ -15,10 +15,10 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/gogpu/gogpu/internal/platform/eventqueue"
-	"github.com/gogpu/gogpu/internal/platform/wayland"
-	"github.com/gogpu/gogpu/internal/platform/x11"
 	"github.com/gogpu/gpucontext"
+	"github.com/trogonengine/platform/internal/platform/eventqueue"
+	"github.com/trogonengine/platform/internal/platform/wayland"
+	"github.com/trogonengine/platform/internal/platform/x11"
 )
 
 // xkbKeyHandler abstracts the keyboard layout handling provided by libxkbcommon.
@@ -246,6 +246,7 @@ func (p *x11Platform) CreateWindow(config Config) (PlatformWindow, error) {
 	}
 	x11Config := x11.Config{
 		Title:       config.Title,
+		AppID:       AppIDOrDefault(config.AppID),
 		Width:       config.Width,
 		Height:      config.Height,
 		Resizable:   config.Resizable,
@@ -1196,7 +1197,7 @@ func (p *waylandPlatform) initSingleConnection(config Config) error { //nolint:g
 
 	// Set window properties on C xdg_toplevel
 	libwl.SetTitle(config.Title)
-	libwl.SetAppID("gogpu")
+	libwl.SetAppID(AppIDOrDefault(config.AppID))
 
 	// Set size constraints if not resizable
 	if !config.Resizable {
