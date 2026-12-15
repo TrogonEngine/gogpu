@@ -23,6 +23,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **`App.FontScale` is the text size that the person chose in the system's settings**, on top of `ScaleFactor` and
+  without anything of it. On Windows it returned the scale of the display, and is now "Text size" of the accessibility
+  settings. On Linux it asks the desktop portal (`text-scaling-factor`) in the background, so that start-up waits for
+  nothing; `GDK_DPI_SCALE` still comes first. On X11, where GNOME puts the text size into `Xft.dpi`, only what
+  `ScaleFactor` does not have yet is in it. The window is drawn again when the size changes.
+- **Positions of file drags are points of the window on every platform**, like those of the pointer. `OnDragDrop`,
+  `OnDragEnter` and `OnDragMove` got physical pixels on Windows and X11, and points on macOS and Wayland.
 - **Dependencies: naga v0.22.7 → v0.22.8.** The validator now refuses entry point arguments/results and struct
   members without bindings (Rust parity) and enforces the `@blend_src` struct rules; the MSL change touches a
   previously broken shape only. gogpu's own shaders (quad, blit, overlay, triangle) compile and the full suite,

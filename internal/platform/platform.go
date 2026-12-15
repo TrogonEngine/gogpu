@@ -149,6 +149,9 @@ const (
 	EventDragLeave    // Files left window area
 	EventScaleChanged // DPI scale factor changed (ADR-059)
 
+	// EventFontScaleChanged tells that FontScale has another answer.
+	EventFontScaleChanged
+
 	// IME lifecycle events. Composition text travels separately from EventChar
 	// so the app layer routes preedit and committed text without double
 	// dispatching the native character messages.
@@ -235,7 +238,9 @@ type PlatformManager interface {
 	// HighContrast returns true if high contrast mode is active.
 	HighContrast() bool
 
-	// FontScale returns font size preference multiplier.
+	// FontScale returns the text size that the person chose in the settings of
+	// the system, 1 for the normal one. It is on top of the window's
+	// ScaleFactor and has nothing of it. EventFontScaleChanged tells of changes.
 	FontScale() float32
 
 	// SubpixelLayout returns the display's subpixel arrangement for LCD text.

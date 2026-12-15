@@ -223,6 +223,7 @@ type Platform struct {
 
 	// DPI scale factor (from Xft.dpi or screen physical size) — process-level
 	scaleFactor float64
+	xftScale    float64 // the same from Xft.dpi, 0 without one
 
 	// Cursor resources — process-level (shared across windows)
 	cursorFontID  ResourceID         // "cursor" font ID (0 = not opened yet)
@@ -598,6 +599,10 @@ func (p *Platform) ScaleFactor() float64 {
 	return p.scaleFactor
 }
 
+// XftScale returns the scale factor in Xft.dpi during Init, and 0 if there was
+// none and [Platform.ScaleFactor] has it from somewhere else.
+func (p *Platform) XftScale() float64 { return p.xftScale }
+
 // physicalToLogical converts X11 physical pixel coordinates to logical DIP.
 // X11 events report physical pixels; all other platforms (Windows, macOS,
 // Wayland, Browser) deliver logical DIP coordinates. This conversion ensures
@@ -640,6 +645,7 @@ func (p *Platform) queryScaleFactor() float64 {
 				scale := dpi / 96.0
 				// Clamp to reasonable range [0.5, 8.0]
 				if scale >= 0.5 && scale <= 8.0 {
+					p.xftScale = scale
 					return scale
 				}
 			}
@@ -683,6 +689,7 @@ func (p *Platform) queryScaleFactorFromXftDPI() float64 {
 			scale := dpi / 96.0
 			// Clamp to reasonable range [0.5, 8.0]
 			if scale >= 0.5 && scale <= 8.0 {
+				p.xftScale = scale
 				return scale
 			}
 		}

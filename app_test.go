@@ -1444,3 +1444,13 @@ func TestInitPlatform_PropagatesUseDirectComposition(t *testing.T) {
 		})
 	}
 }
+
+// Another text size of the system shows at once.
+func TestFontScaleChangeRedraws(t *testing.T) {
+	app := newTestApp()
+	app.invalidator = newInvalidator(func() {})
+	app.classifyEvent(&platform.Event{Type: platform.EventFontScaleChanged}, nil, nil)
+	if !app.invalidator.Consume() {
+		t.Error("nothing is drawn after the text size has changed")
+	}
+}

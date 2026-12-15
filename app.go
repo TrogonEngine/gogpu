@@ -1173,6 +1173,8 @@ func (a *App) classifyEvent(event *platform.Event, lastResize *platform.Event, s
 		}
 	case platform.EventClose:
 		a.windowCloseEvent(event)
+	case platform.EventFontScaleChanged:
+		a.RequestRedraw()
 	case platform.EventExpose:
 		// No X11 background pixmap — repaint revealed regions ourselves.
 		a.RequestRedraw()
@@ -2105,7 +2107,11 @@ func (a *App) HighContrast() bool {
 	return false
 }
 
-// FontScale returns the user's font size preference multiplier.
+// FontScale returns the text size that the person chose in the settings of the
+// system, 1 for the normal one: "Text size" on Windows, and what the desktop
+// portal tells on Linux, unless GDK_DPI_SCALE overrides it. It comes on top of
+// ScaleFactor, which has nothing of it. The window is drawn again when it
+// changes. macOS and browsers have no such setting, so it is 1 there.
 // Implements gpucontext.PlatformProvider.
 func (a *App) FontScale() float32 {
 	if a.manager != nil {
