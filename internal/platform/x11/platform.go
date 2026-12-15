@@ -85,8 +85,8 @@ type PlatformEvent struct {
 
 	// File drag-and-drop (EventTypeDragEnter, EventTypeDragDrop, EventTypeDragMove, EventTypeDragLeave)
 	DragPaths []string // file paths (set on DragEnter and DragDrop)
-	DragX     float64  // drop/hover position in physical pixels
-	DragY     float64  // drop/hover position in physical pixels
+	DragX     float64  // drop/hover position in points, as of the pointer
+	DragY     float64  // drop/hover position in points, as of the pointer
 }
 
 // xlibHandle holds the Xlib Display* pointer required for Vulkan surface creation.

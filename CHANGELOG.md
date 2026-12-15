@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Positions of file drags are points of the window on every platform**, like those of the pointer. `OnDragDrop`,
+  `OnDragEnter` and `OnDragMove` got physical pixels on Windows and X11, and points on macOS and Wayland.
 - **Dependencies: naga v0.22.7 → v0.22.8.** The validator now refuses entry point arguments/results and struct
   members without bindings (Rust parity) and enforces the `@blend_src` struct rules; the MSL change touches a
   previously broken shape only. gogpu's own shaders (quad, blit, overlay, triangle) compile and the full suite,

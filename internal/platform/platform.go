@@ -92,8 +92,8 @@ type Event struct {
 
 	// File drag-and-drop (EventDragEnter, EventDragDrop, EventDragMove, EventDragLeave)
 	DragPaths []string // file paths (set on DragEnter and DragDrop)
-	DragX     float64  // drop/hover position in physical pixels
-	DragY     float64  // drop/hover position in physical pixels
+	DragX     float64  // drop/hover position in points, as of the pointer
+	DragY     float64  // drop/hover position in points, as of the pointer
 
 	// Scale factor (EventScaleChanged)
 	ScaleFactor float64

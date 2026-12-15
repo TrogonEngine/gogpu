@@ -304,8 +304,9 @@ func (a *App) OnAnyWindowClosed(fn func(WindowID)) *App {
 // OnDragDrop sets the callback for OS file drag-and-drop events.
 // When files are dragged from the OS file manager and dropped on the window,
 // this callback is invoked with the list of file paths and the drop position
-// in physical pixels. Supported on Windows (WM_DROPFILES), macOS
-// (NSDraggingDestination), X11 (XDND v5), and Wayland (wl_data_device).
+// in points of the window, like those of the pointer. Supported on Windows
+// (WM_DROPFILES), macOS (NSDraggingDestination), X11 (XDND v5), and Wayland
+// (wl_data_device).
 func (a *App) OnDragDrop(fn func(paths []string, x, y float64)) *App {
 	a.onFileDrop = fn
 	return a

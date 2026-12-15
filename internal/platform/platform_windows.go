@@ -2104,12 +2104,13 @@ func (p *windowsPlatform) handleDropFiles(w *win32Window, wParam uintptr) {
 	procDragFinish.Call(hDrop)
 
 	if len(paths) > 0 {
+		scale := max(w.scaleFactor(), 1) // in points, as those of the pointer
 		p.queueEvent(Event{
 			WindowID:  w.id,
 			Type:      EventDragDrop,
 			DragPaths: paths,
-			DragX:     float64(pt.x),
-			DragY:     float64(pt.y),
+			DragX:     float64(pt.x) / scale,
+			DragY:     float64(pt.y) / scale,
 		})
 	}
 }

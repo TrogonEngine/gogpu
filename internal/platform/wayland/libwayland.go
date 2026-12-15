@@ -216,8 +216,8 @@ type LibwaylandHandle struct {
 	dndHasURIList bool    // true if the DnD offer advertised text/uri-list
 	dndSerial     uint32  // serial from enter event (for accept)
 	dndSurface    uintptr // wl_surface* where drag entered (for multi-window routing)
-	dndX          float64 // current drag position (surface-local, physical pixels)
-	dndY          float64 // current drag position (surface-local, physical pixels)
+	dndX          float64 // current drag position (surface-local, in points)
+	dndY          float64 // current drag position (surface-local, in points)
 	dndMu         sync.Mutex
 	dndCallbacks  *DnDCallbacks // Go callbacks for DnD events (set by platform layer)
 

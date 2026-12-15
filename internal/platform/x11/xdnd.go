@@ -58,8 +58,8 @@ type xdndState struct {
 	sourceWindow ResourceID // source window that initiated the drag
 	version      uint32     // XDND protocol version of source
 	hasURIList   bool       // source supports text/uri-list
-	lastX        float64    // last position (physical pixels)
-	lastY        float64    // last position (physical pixels)
+	lastX        float64    // last position (points of the window)
+	lastY        float64    // last position (points of the window)
 	dropPending  bool       // waiting for SelectionNotify after XdndDrop
 }
 
@@ -213,6 +213,7 @@ func (p *Platform) handleXdndPosition(w *x11Window, data [5]uint32) PlatformEven
 		}
 	}
 
+	x, y = p.physicalToLogical(x, y)
 	w.xdndState.lastX = x
 	w.xdndState.lastY = y
 
@@ -309,8 +310,7 @@ func (p *Platform) waitForXdndSelectionNotify(w *x11Window) PlatformEvent {
 						y = float64(dstY)
 					}
 				}
-				w.xdndState.lastX = x
-				w.xdndState.lastY = y
+				w.xdndState.lastX, w.xdndState.lastY = p.physicalToLogical(x, y)
 			}
 		}
 	}
