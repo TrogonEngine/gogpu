@@ -44,6 +44,10 @@ import (
 // directly rather than triggering a fallback that would open a second dialog.
 var errPortalUnavailable = errors.New("portal: unavailable")
 
+// portalCallTimeout bounds the wait for a portal method's return, which a
+// working portal sends at once; the user's answer comes later, unbounded.
+var portalCallTimeout = 30 * time.Second
+
 // D-Bus message type codes (first byte of fixed header).
 const (
 	dbusMsgCall   byte = 1
@@ -92,6 +96,7 @@ type dbusConn struct {
 	rw      net.Conn
 	serial  uint32
 	name    string     // unique bus name assigned by Hello (e.g. ":1.42")
+	unixFDs bool       // the bus agreed to Unix FD passing during auth
 	writeMu sync.Mutex // serializes complete D-Bus writes and serial allocation
 }
 
@@ -224,8 +229,14 @@ func dbusParseParams(s string) map[string]string {
 }
 
 // auth performs SASL EXTERNAL authentication on a newly opened D-Bus connection.
-// Protocol: "\x00AUTH EXTERNAL <hex-uid>\r\n" → "OK <guid>\r\n" → "BEGIN\r\n".
+// Protocol: "\x00AUTH EXTERNAL <hex-uid>\r\n" → "OK <guid>\r\n" →
+// "NEGOTIATE_UNIX_FD\r\n" → "AGREE_UNIX_FD\r\n" → "BEGIN\r\n".
 // The hex-uid is the ASCII representation of os.Getuid() encoded as hex bytes.
+//
+// Unix FD passing must be negotiated before BEGIN: the bus disconnects a
+// client that sends a message with UNIX_FDS on a connection that did not
+// negotiate it.  A bus that refuses ("ERROR") leaves the connection usable for
+// messages without descriptors; sendCallWithFDs then reports the refusal.
 func (c *dbusConn) auth() error {
 	uid := hex.EncodeToString([]byte(strconv.Itoa(os.Getuid())))
 	if _, err := fmt.Fprintf(c.rw, "\x00AUTH EXTERNAL %s\r\n", uid); err != nil {
@@ -237,6 +248,16 @@ func (c *dbusConn) auth() error {
 	}
 	if !strings.HasPrefix(line, "OK ") {
 		return fmt.Errorf("auth rejected: %s", line)
+	}
+	if _, isUnix := c.rw.(*net.UnixConn); isUnix {
+		if _, err := fmt.Fprint(c.rw, "NEGOTIATE_UNIX_FD\r\n"); err != nil {
+			return err
+		}
+		line, err = dbusReadLine(c.rw)
+		if err != nil {
+			return err
+		}
+		c.unixFDs = line == "AGREE_UNIX_FD"
 	}
 	_, err = fmt.Fprint(c.rw, "BEGIN\r\n")
 	return err
@@ -333,6 +354,9 @@ func (c *dbusConn) sendCallWithFDs(dest, path, iface, member, sig string, body [
 		if !ok {
 			return c.serial, fmt.Errorf("dbus: UnixFDs require UnixConn, got %T", c.rw)
 		}
+		if !c.unixFDs {
+			return c.serial, errors.New("dbus: bus did not agree to Unix FD passing")
+		}
 		n, _, writeErr := conn.WriteMsgUnix(raw, unix.UnixRights(fds...), nil)
 		err = writeErr
 		if err == nil && n != len(raw) {
@@ -378,7 +402,8 @@ func (c *dbusConn) closeRequest(handlePath string) {
 //     signal on handlePath (or return the signal buffered in phase 1).
 //
 // Returns nil, nil if the portal reports that the user canceled (response code 1).
-// A 5-minute deadline guards against a hung or crashed portal daemon.
+// The method return must arrive within portalCallTimeout; after that the
+// dialog is up and the user may take as long as they like.
 func (c *dbusConn) waitResponse(callSerial uint32, handlePath string) ([]string, error) {
 	body, err := c.waitResponseBody(callSerial, handlePath)
 	if err != nil {
@@ -393,7 +418,8 @@ func (c *dbusConn) waitResponse(callSerial uint32, handlePath string) ([]string,
 // to decode URI results.  Signals may arrive before the method return, so the
 // first matching signal is buffered until the return is observed.
 func (c *dbusConn) waitResponseBody(callSerial uint32, handlePath string) ([]byte, error) {
-	c.rw.SetDeadline(time.Now().Add(5 * time.Minute))
+	_ = c.rw.SetDeadline(time.Now().Add(portalCallTimeout))
+	defer func() { _ = c.rw.SetDeadline(time.Time{}) }()
 	var early *dbusMsg // Response signal buffered before METHOD_RETURN
 	gotReturn := false
 	for {
@@ -405,10 +431,15 @@ func (c *dbusConn) waitResponseBody(callSerial uint32, handlePath string) ([]byt
 		if !gotReturn {
 			if msg.ReplyTo == callSerial {
 				if msg.Type == dbusMsgError {
-					return nil, fmt.Errorf("portal: method error")
+					// The call was refused before any dialog was shown (no
+					// portal service, no such interface): callers may fall
+					// back to another implementation.
+					return nil, fmt.Errorf("%w: method error %s", errPortalUnavailable, msg.ErrorName)
 				}
 				if msg.Type == dbusMsgReturn {
 					gotReturn = true
+					// The dialog is up now: wait on the user, not a clock.
+					_ = c.rw.SetDeadline(time.Time{})
 					if early != nil {
 						return early.Body, nil
 					}

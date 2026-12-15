@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/gogpu/gogpu/gpu/types"
-	"github.com/gogpu/gogpu/internal/platform"
 	"github.com/gogpu/gpucontext"
-	"github.com/gogpu/wgpu"
+	wgpu "github.com/trogonengine/gpu"
+	"github.com/trogonengine/platform/gpu/types"
+	"github.com/trogonengine/platform/internal/platform"
 )
 
 // WindowID uniquely identifies a window within the application. Zero is invalid.
@@ -352,6 +352,7 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 	}
 
 	// Create platform window via PlatformManager.
+	config.AppID = a.config.AppID // one application, one ID for all its windows
 	platWindow, err := a.manager.CreateWindow(platformWindowConfig(config, a.config.GraphicsAPI))
 	if err != nil {
 		return nil, fmt.Errorf("gogpu: create window: %w", err)
@@ -482,6 +483,7 @@ func (a *App) WindowCount() int {
 func platformWindowConfig(config Config, api types.GraphicsAPI) platform.Config {
 	return platform.Config{
 		Title:       config.Title,
+		AppID:       config.AppID,
 		Width:       config.Width,
 		Height:      config.Height,
 		Resizable:   config.Resizable,

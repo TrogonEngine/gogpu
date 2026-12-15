@@ -7,9 +7,9 @@ import (
 	"strings"
 	"sync/atomic"
 
-	"github.com/gogpu/gogpu/internal/compositor"
-	"github.com/gogpu/gogpu/internal/platform"
-	"github.com/gogpu/wgpu"
+	wgpu "github.com/trogonengine/gpu"
+	"github.com/trogonengine/platform/internal/compositor"
+	"github.com/trogonengine/platform/internal/platform"
 )
 
 // nopHandler silently discards all log records.

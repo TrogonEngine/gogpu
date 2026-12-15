@@ -3,9 +3,9 @@ package gogpu
 import (
 	"testing"
 
-	"github.com/gogpu/gogpu/internal/compositor"
 	"github.com/gogpu/gpucontext"
 	"github.com/gogpu/gputypes"
+	"github.com/trogonengine/platform/internal/compositor"
 )
 
 // newPipelineFailureRenderer returns a software renderer whose surface

@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gogpu/gogpu/input"
-	"github.com/gogpu/gogpu/internal/platform"
+	"github.com/trogonengine/platform/input"
+	"github.com/trogonengine/platform/internal/platform"
 )
 
 // closeRequestedWindow is a platform window whose close was requested: the

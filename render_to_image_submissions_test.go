@@ -3,7 +3,7 @@ package gogpu
 import (
 	"testing"
 
-	"github.com/gogpu/gogpu/gmath"
+	"github.com/trogonengine/platform/gmath"
 )
 
 // Headless renderers have no EndFrame to free completed command buffers,

@@ -5,7 +5,7 @@ import (
 	"image"
 
 	"github.com/gogpu/gputypes"
-	"github.com/gogpu/wgpu"
+	wgpu "github.com/trogonengine/gpu"
 )
 
 // BlitDrawRecorder is the interface content renderers (gg, g3d) implement to
