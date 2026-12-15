@@ -12,13 +12,13 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/gogpu/gogpu/gpu/backend/native"
-	"github.com/gogpu/gogpu/gpu/types"
-	"github.com/gogpu/gogpu/internal/compositor"
-	"github.com/gogpu/gogpu/internal/platform"
 	"github.com/gogpu/gpucontext"
 	"github.com/gogpu/gputypes"
-	"github.com/gogpu/wgpu"
+	wgpu "github.com/trogonengine/gpu"
+	"github.com/trogonengine/platform/gpu/backend/native"
+	"github.com/trogonengine/platform/gpu/types"
+	"github.com/trogonengine/platform/internal/compositor"
+	"github.com/trogonengine/platform/internal/platform"
 )
 
 const (
@@ -544,6 +544,24 @@ func (ws *RenderTarget) configure(device *wgpu.Device, adapter *wgpu.Adapter) er
 		AlphaMode:   alphaMode,
 		PresentMode: presentMode,
 	})
+}
+
+// setVSync switches the present mode of a surface, between frames on the
+// render thread. A surface not configured yet picks it up when it is. When the
+// switch fails the surface is left unconfigured, and the next frame's resize
+// configures it again.
+func (r *Renderer) setVSync(ws *RenderTarget, vsync bool) {
+	if ws == nil || ws.vsync == vsync {
+		return
+	}
+	ws.vsync = vsync
+	if ws.state != SurfaceConfigured {
+		return
+	}
+	if err := configureRenderTargetFn(ws, r.device, r.adapter); err != nil {
+		slog.Warn("gogpu: switching vsync failed, retrying next frame", "vsync", vsync, "err", err)
+		ws.state = SurfaceReady
+	}
 }
 
 // resolvePresentMode selects the best available present mode following the

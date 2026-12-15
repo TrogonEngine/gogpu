@@ -492,3 +492,26 @@ func TestSyncPopupEnabled_UnknownIDSkipped(t *testing.T) {
 
 	syncPopupEnabled(hPopup) // must not panic and must be a no-op
 }
+
+// Rebuilding the menu restarts the command IDs, so they never wrap.
+func TestResetMenuCmdIDs(t *testing.T) {
+	for i := 0; i < 10; i++ {
+		nextMenuCmdID()
+	}
+	resetMenuCmdIDs()
+	if id := nextMenuCmdID(); id != 0x1000 {
+		t.Errorf("first ID after reset = %#x, want 0x1000", id)
+	}
+}
+
+func TestApplyMenuRestartsCommandIDs(t *testing.T) {
+	p := newPlatformManager().(*windowsPlatform)
+	t.Cleanup(func() { clearMenuState(t) })
+	for i := 0; i < 100; i++ {
+		nextMenuCmdID()
+	}
+	p.applyMenu() // no window: clears the old menu state only
+	if id := nextMenuCmdID(); id != 0x1000 {
+		t.Errorf("first ID after applyMenu = %#x, want 0x1000", id)
+	}
+}
