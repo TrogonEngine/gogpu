@@ -1427,15 +1427,7 @@ func (a *App) renderFrameGPU(frames []windowFrame) {
 		// stale). One retry only — looping can livelock a live resize; if still
 		// outdated, request another frame since nothing else reschedules on-demand.
 		if ws.frameStarted && a.renderer.endFrameForSurface(ws) {
-			ws.prepareLazyAcquire()
-			frame.onDraw(newContextForSurface(a.renderer, ws, ws.platWindow.ScaleFactor()))
-			if ws.frameStarted {
-				if a.renderer.endFrameForSurface(ws) {
-					a.RequestRedraw()
-				}
-			} else if ws.acquireFailed {
-				a.RequestRedraw() // the re-render got no image, so the frame is still owed
-			}
+			a.rerenderOutdated(ws, frame.onDraw)
 		}
 
 		// Self-sustaining debug overlay loop (ADR-066, Chromium pattern):
@@ -1451,6 +1443,20 @@ func (a *App) renderFrameGPU(frames []windowFrame) {
 
 	// Poll submissions once after all windows are presented.
 	a.renderer.pollSubmissions()
+}
+
+// rerenderOutdated draws a window once more after its present was outdated, and
+// asks for another frame if this one was not shown either.
+func (a *App) rerenderOutdated(ws *RenderTarget, onDraw func(*Context)) {
+	ws.prepareLazyAcquire()
+	onDraw(newContextForSurface(a.renderer, ws, ws.platWindow.ScaleFactor()))
+	owed := ws.acquireFailed // the re-render got no image
+	if ws.frameStarted {
+		owed = a.renderer.endFrameForSurface(ws)
+	}
+	if owed {
+		a.RequestRedraw()
+	}
 }
 
 func (a *App) syncFrameSurfaceSize(ws *RenderTarget, physW, physH int) {
