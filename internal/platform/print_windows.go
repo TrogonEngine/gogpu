@@ -27,9 +27,11 @@ const (
 	pdPageNums                   = 0x00000002
 	pdReturnDC                   = 0x00000100
 	pdUseDevModeCopiesAndCollate = 0x00040000
-	// PRINTDLGEX result actions.
+	// PRINTDLGEX result actions (PD_RESULT_CANCEL, PD_RESULT_PRINT).
+	// PD_RESULT_APPLY (2) is reported as unexpected: the dialog was closed
+	// with Apply, which does not print.
+	pdResultCancel = 0
 	pdResultPrint  = 1
-	pdResultCancel = 2
 
 	// START_PAGE_GENERAL selects the General tab in the PRINTDLGEXW property
 	// sheet. Zero means the first driver-defined page and is not deterministic
@@ -44,9 +46,10 @@ const (
 	// not parsed by this package, so expose the full practical dialog range.
 	printDialogMaxPage = math.MaxUint32
 
-	// Keep individual Escape calls below the size accepted by older printer
-	// drivers.  The document itself may be arbitrarily larger.
-	printEscapeChunkSize = 64 * 1024
+	// PASSTHROUGH input starts with a WORD byte count, so one Escape call
+	// carries at most 65535 data bytes.  The document itself may be
+	// arbitrarily larger.
+	printEscapeChunkSize = math.MaxUint16
 )
 
 // printDlgEx mirrors PRINTDLGEXW.  Pointer-sized fields are represented as
@@ -102,7 +105,7 @@ type windowsPrintSyscalls struct {
 	startPage    func(uintptr) int32
 	endPage      func(uintptr) int32
 	endDoc       func(uintptr) int32
-	escape       func(uintptr, int32, uint32, uintptr, uintptr) int32
+	escape       func(hdc uintptr, escape int32, inputCount uint32, input unsafe.Pointer, output uintptr) int32
 	abortDoc     func(uintptr) int32
 	cancelDialog func(uintptr)
 }
@@ -150,8 +153,8 @@ var windowsPrintCalls = windowsPrintSyscalls{
 		r, _, _ := procEndDocPrint.Call(hdc)
 		return int32(r)
 	},
-	escape: func(hdc uintptr, escape int32, inputCount uint32, input, output uintptr) int32 {
-		r, _, _ := procEscapePrint.Call(hdc, uintptr(escape), uintptr(inputCount), input, output)
+	escape: func(hdc uintptr, escape int32, inputCount uint32, input unsafe.Pointer, output uintptr) int32 {
+		r, _, _ := procEscapePrint.Call(hdc, uintptr(escape), uintptr(inputCount), uintptr(input), output)
 		return int32(r)
 	},
 	abortDoc: func(hdc uintptr) int32 {
@@ -470,6 +473,7 @@ func spoolWindowsDocument(ctx context.Context, request PrintRequest, hdc uintptr
 	}
 
 	data := request.Document.Data
+	var buf []byte
 	for offset := 0; offset < len(data); {
 		if ctx.Err() != nil || job.isCanceled() {
 			calls.abortDoc(hdc)
@@ -483,11 +487,12 @@ func spoolWindowsDocument(ctx context.Context, request PrintRequest, hdc uintptr
 		if len(chunk) == 0 {
 			break
 		}
-		// calls.escape is a func value, so the uintptr argument does not keep the
-		// chunk alive or in place (P1-FFI-001): pin it for the call.
+		buf = passthroughBuffer(buf, chunk)
+		// The buffer is handed on to the printer driver as a uintptr: pin it
+		// for the call (P1-FFI-001).
 		var pinner runtime.Pinner
-		pinner.Pin(&chunk[0])
-		ok := calls.escape(hdc, passthroughEscape, uint32(len(chunk)), uintptr(unsafe.Pointer(&chunk[0])), 0) > 0
+		pinner.Pin(&buf[0])
+		ok := calls.escape(hdc, passthroughEscape, uint32(len(buf)), unsafe.Pointer(&buf[0]), 0) > 0
 		pinner.Unpin()
 		if !ok {
 			calls.abortDoc(hdc)
@@ -523,3 +528,11 @@ var _ PrintManager = (*windowsPlatform)(nil)
 // and printer drivers are process-global; overlapping modal dialogs otherwise
 // race the default printer selection and make cancellation nondeterministic.
 var windowsPrintMu sync.Mutex
+
+// passthroughBuffer lays out a PASSTHROUGH escape input in buf: a
+// little-endian WORD holding len(chunk), then the chunk. len(chunk) must not
+// exceed printEscapeChunkSize.
+func passthroughBuffer(buf, chunk []byte) []byte {
+	buf = append(buf[:0], byte(len(chunk)), byte(len(chunk)>>8))
+	return append(buf, chunk...)
+}

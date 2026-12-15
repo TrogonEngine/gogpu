@@ -1,23 +1,17 @@
-module github.com/gogpu/gogpu
+module github.com/trogonengine/platform
 
 go 1.25.0
 
 require (
-	github.com/go-webgpu/goffi v0.6.8
 	github.com/gogpu/gpucontext v0.32.1
 	github.com/gogpu/gputypes v0.9.2
-	github.com/gogpu/wgpu v0.35.6
+	github.com/trogonengine/goffi v0.6.9-0.20261215015804-0008ff855f52
+	github.com/trogonengine/gpu v0.0.0-20261215163406-431d74e736a7
 	golang.org/x/sys v0.47.0
 )
 
 require (
+	github.com/go-webgpu/goffi v0.6.8 // indirect
 	github.com/go-webgpu/webgpu v0.6.0 // indirect
-	github.com/gogpu/naga v0.22.8 // indirect
-)
-
-// Use the TrogonEngine forks at these versions so workspace checkouts still take precedence.
-replace (
-	github.com/go-webgpu/goffi v0.6.8 => github.com/trogonengine/goffi v0.6.9-0.20261213003626-41d17de267ef
-	github.com/gogpu/naga v0.22.8 => github.com/trogonengine/shader v0.22.9-0.20261213003058-c7d3a4fd8451
-	github.com/gogpu/wgpu v0.35.6 => github.com/trogonengine/gpu v0.0.0-20261213142409-55cd78ebe38a
+	github.com/trogonengine/shader v0.22.9-0.20261215015804-fb6441f0084b // indirect
 )
