@@ -296,13 +296,11 @@ func (c *Connection) Close() error {
 	c.closed = true
 	c.mu.Unlock()
 
+	// Waiters in sendRequestWithReply wake on done. Their reply channels are
+	// dropped, not closed: a closed channel would hand them a nil reply.
 	close(c.done)
 
-	// Close pending reply channels
 	c.replyMu.Lock()
-	for _, ch := range c.pendingReplies {
-		close(ch)
-	}
 	c.pendingReplies = nil
 	c.replyMu.Unlock()
 
@@ -387,8 +385,13 @@ func (c *Connection) sendRequestWithReply(data []byte) ([]byte, error) {
 	ch := make(chan []byte, 1)
 
 	c.writeMu.Lock()
-	seq := c.getNextSeq()
 	c.replyMu.Lock()
+	if c.pendingReplies == nil { // closed after the check above
+		c.replyMu.Unlock()
+		c.writeMu.Unlock()
+		return nil, ErrConnectionClosed
+	}
+	seq := c.getNextSeq()
 	c.pendingReplies[seq] = ch
 	c.replyMu.Unlock()
 

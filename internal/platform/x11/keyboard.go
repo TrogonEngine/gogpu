@@ -486,6 +486,27 @@ func (km *KeyboardMapping) KeycodeToKeysymGroup(keycode uint8, shift, capsLock b
 	return baseSym
 }
 
+// KeycodeToKeysymLevel is KeycodeToKeysymGroup with AltGr (ISO_Level3)
+// support. The core keymap an XKB server publishes puts the first group's
+// third and fourth levels in columns 4 and 5, after the two groups' first two
+// levels; other groups' upper levels have no fixed core column.
+func (km *KeyboardMapping) KeycodeToKeysymLevel(keycode uint8, shift, capsLock bool, group int, level3 bool) Keysym {
+	if level3 && group == 0 && km.KeysymsPerCode >= 5 &&
+		keycode >= km.MinKeycode && keycode <= km.MaxKeycode {
+		base := int(keycode-km.MinKeycode)*km.KeysymsPerCode + 4
+		if base < len(km.Keysyms) {
+			sym := km.Keysyms[base]
+			if shift && km.KeysymsPerCode >= 6 && base+1 < len(km.Keysyms) && km.Keysyms[base+1] != 0 {
+				sym = km.Keysyms[base+1]
+			}
+			if sym != 0 && sym != KeysymVoidSymbol {
+				return sym
+			}
+		}
+	}
+	return km.KeycodeToKeysymGroup(keycode, shift, capsLock, group)
+}
+
 // KeysymToRune converts an X11 keysym to a Unicode rune.
 // Handles all legacy X11 scripts via the universal keysym-to-Unicode table
 // (828 entries covering Latin extended, Cyrillic, Arabic, Greek, Hebrew,

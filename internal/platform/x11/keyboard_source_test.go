@@ -46,7 +46,7 @@ func TestDispatchServerKeymapText(t *testing.T) {
 	}
 	w := &x11Window{events: eventqueue.New[PlatformEvent](eventqueue.DefaultCapacity)}
 
-	if !dispatchServerKeymapText(w, keymap, 38, gpucontext.ModShift, 0) {
+	if !dispatchServerKeymapText(w, keymap, 38, gpucontext.ModShift, 0, false) {
 		t.Fatal("dispatchServerKeymapText did not dispatch a printable keysym")
 	}
 	event, ok := w.events.Pop()
@@ -67,7 +67,7 @@ func TestDispatchServerKeymapTextRejectsNonPrintable(t *testing.T) {
 	}
 	w := &x11Window{events: eventqueue.New[PlatformEvent](eventqueue.DefaultCapacity)}
 
-	if dispatchServerKeymapText(w, keymap, 67, 0, 0) {
+	if dispatchServerKeymapText(w, keymap, 67, 0, 0, false) {
 		t.Fatal("dispatchServerKeymapText dispatched a non-printable keysym")
 	}
 	if _, ok := w.events.Pop(); ok {
