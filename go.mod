@@ -6,7 +6,7 @@ require (
 	github.com/gogpu/gpucontext v0.32.1
 	github.com/gogpu/gputypes v0.9.2
 	github.com/trogonengine/goffi v0.6.9-0.20261215015804-0008ff855f52
-	github.com/trogonengine/gpu v0.0.0-20261215162608-d78f9b6ef522
+	github.com/trogonengine/gpu v0.0.0-20261215163406-431d74e736a7
 	golang.org/x/sys v0.47.0
 )
 
