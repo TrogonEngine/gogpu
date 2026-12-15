@@ -8,8 +8,8 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/go-webgpu/goffi/ffi"
-	"github.com/go-webgpu/goffi/types"
+	"github.com/trogonengine/goffi/ffi"
+	"github.com/trogonengine/goffi/types"
 )
 
 // Errors returned by BlitPixels operations.
@@ -20,9 +20,11 @@ var (
 
 // CoreGraphics alpha info constants.
 const (
-	// kCGImageAlphaLast — the alpha component is stored in the least significant
-	// bits of each pixel (RGBA byte order).
-	cgImageAlphaLast = 3
+	// kCGImageAlphaNoneSkipLast — RGBX byte order, the fourth byte ignored.
+	// CGBitmapContextCreate accepts only premultiplied or skipped alpha for
+	// 8-bit RGB; kCGImageAlphaLast makes it return NULL. The pixels are
+	// presented opaque, as the X11 and GDI blits do.
+	cgImageAlphaNoneSkipLast = 5
 
 	// kCGBitmapByteOrderDefault — use the default byte order.
 	cgBitmapByteOrderDefault = 0
@@ -182,7 +184,7 @@ func CreateCGImageFromRGBA(pixels []byte, width, height int) (uintptr, error) {
 	w := uint64(width)
 	h := uint64(height)
 	bytesPerRow := uint64(stride)
-	bitmapInfo := uint32(cgImageAlphaLast | cgBitmapByteOrderDefault)
+	bitmapInfo := uint32(cgImageAlphaNoneSkipLast | cgBitmapByteOrderDefault)
 
 	// Create bitmap context from pixel data. dataPtr is an unsafe.Pointer, not a
 	// uintptr, so the GC keeps pixels alive and the stack copier would update it

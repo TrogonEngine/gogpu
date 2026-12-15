@@ -54,6 +54,13 @@ func nextMenuCmdID() uint16 {
 	return uint16(menuCmdIDCounter.Add(1) - 1)
 }
 
+// resetMenuCmdIDs restarts command ID allocation at 0x1000. applyMenu calls
+// it once the previous menu bar and its actions are gone, so rebuilding the
+// menu again and again never wraps the uint16 IDs into the systray range.
+func resetMenuCmdIDs() {
+	menuCmdIDCounter.Store(0x1000)
+}
+
 // menuActions maps command ID → action callback for WM_COMMAND dispatch.
 var menuActions sync.Map // map[uint16]func()
 
@@ -99,18 +106,15 @@ func (p *windowsPlatform) applyMenu() {
 	}
 	menuActions.Clear()
 	menuItemDisabled.Clear()
+	resetMenuCmdIDs()
 
-	hwnd := uintptr(0)
-	if p.primary != nil {
-		hwnd = uintptr(p.primary.hwnd)
-	}
-	if hwnd == 0 {
+	w := p.primary
+	if w == nil || w.hwnd == 0 {
 		return
 	}
 
 	if len(items) == 0 {
-		procSetMenu.Call(hwnd, 0)
-		procDrawMenuBar.Call(hwnd)
+		w.setMenuKeepingClientSize(0)
 		return
 	}
 
@@ -124,8 +128,35 @@ func (p *windowsPlatform) applyMenu() {
 	}
 
 	p.hMenu = windows.Handle(hMenuBar)
-	procSetMenu.Call(hwnd, hMenuBar)
+	w.setMenuKeepingClientSize(hMenuBar)
+}
+
+// setMenuKeepingClientSize sets the window's menu bar (0 removes it). Adding
+// or removing the bar resizes the window so the client area keeps its size,
+// as the app asked for a client size, unless the window is maximized,
+// minimized or fullscreen, whose size the monitor sets.
+func (w *win32Window) setMenuKeepingClientSize(hMenu uintptr) {
+	hwnd := uintptr(w.hwnd)
+	hadMenu := hasMenuBar(hwnd)
+	var client rect
+	procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&client)))
+
+	procSetMenu.Call(hwnd, hMenu)
 	procDrawMenuBar.Call(hwnd)
+
+	if hadMenu == (hMenu != 0) || w.fullscreen {
+		return
+	}
+	if zoomed, _, _ := procIsZoomed.Call(hwnd); zoomed != 0 {
+		return
+	}
+	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
+		return
+	}
+	outW, outH := w.outerSizeForPhysicalClientAt(client.right-client.left, client.bottom-client.top,
+		dpiForWindow(hwnd))
+	procSetWindowPos.Call(hwnd, 0, 0, 0, uintptr(outW), uintptr(outH),
+		swpNoMove|swpNoZOrder|swpNoActivate)
 }
 
 // buildMenuPopup creates a Win32 popup HMENU from items.

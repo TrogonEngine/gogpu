@@ -7,7 +7,8 @@ package platform
 import (
 	"encoding/binary"
 	"fmt"
-	"runtime"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -101,7 +102,21 @@ func startDragWindows(paths []string, done func(DragResult)) {
 	}
 
 	dataObj := newSimpleDataObject(hGlobal)
+	if dataObj == nil {
+		procGlobalFree.Call(hGlobal)
+		if done != nil {
+			done(DragCancelled)
+		}
+		return
+	}
 	dropSrc := newSimpleDropSource()
+	if dropSrc == nil {
+		dataObjRelease(dataObj.comPtr())
+		if done != nil {
+			done(DragCancelled)
+		}
+		return
+	}
 
 	var dwEffect uint32
 	hr, _, _ := procDoDragDrop.Call(
@@ -110,8 +125,10 @@ func startDragWindows(paths []string, done func(DragResult)) {
 		uintptr(dropEffectCopy|dropEffectMove),
 		uintptr(unsafe.Pointer(&dwEffect)),
 	)
-	runtime.KeepAlive(dataObj)
-	runtime.KeepAlive(dropSrc)
+	// Drop the creation references. A drop target that still holds the data
+	// object keeps it, and its HGLOBAL, alive until its own Release.
+	dataObjRelease(dataObj.comPtr())
+	dropSrcRelease(dropSrc.comPtr())
 
 	var result DragResult
 	switch hr {
@@ -183,45 +200,97 @@ func buildDropFilesHGlobal(paths []string) (uintptr, error) {
 	return hGlobal, nil
 }
 
+// --- COM object memory ---
+//
+// The COM objects handed to OLE live in GlobalAlloc memory, not on the Go
+// heap: OLE keeps them as bare pointers that the garbage collector cannot see,
+// and a drop target may hold one after DoDragDrop returns. Each object frees
+// itself when Release drops its count to zero. Their fields are plain
+// integers, never Go pointers. The vtables are built once and shared.
+
+var dragVtbls struct {
+	once                      sync.Once
+	dataObj, enumFmt, dropSrc uintptr
+}
+
+// newComVtbl allocates a vtable of callbacks in non-GC memory. It lives for
+// the process, like the callbacks themselves.
+func newComVtbl(fns ...any) uintptr {
+	mem, _, _ := procGlobalAlloc.Call(uintptr(gmemFixed), uintptr(len(fns))*unsafe.Sizeof(uintptr(0)))
+	if mem == 0 {
+		return 0
+	}
+	vtbl := unsafe.Slice((*uintptr)(unsafe.Pointer(mem)), len(fns)) //nolint:govet // GlobalAlloc returns non-GC memory
+	for i, fn := range fns {
+		vtbl[i] = syscall.NewCallback(fn)
+	}
+	return mem
+}
+
+func initDragVtbls() {
+	dragVtbls.once.Do(func() {
+		dragVtbls.dataObj = newComVtbl(
+			// IUnknown
+			dataObjQueryInterface, dataObjAddRef, dataObjRelease,
+			// IDataObject
+			dataObjGetData, dataObjGetDataHere, dataObjQueryGetData,
+			dataObjGetCanonicalFormatEtc, dataObjSetData, dataObjEnumFormatEtc,
+			dataObjDAdvise, dataObjDUnadvise, dataObjEnumDAdvise,
+		)
+		dragVtbls.enumFmt = newComVtbl(
+			// IUnknown
+			enumFmtQueryInterface, enumFmtAddRef, enumFmtRelease,
+			// IEnumFORMATETC
+			enumFmtNext, enumFmtSkip, enumFmtReset, enumFmtClone,
+		)
+		dragVtbls.dropSrc = newComVtbl(
+			// IUnknown
+			dropSrcQueryInterface, dropSrcAddRef, dropSrcRelease,
+			// IDropSource
+			dropSrcQueryContinueDrag, dropSrcGiveFeedback,
+		)
+	})
+}
+
+// newComObject allocates zeroed non-GC memory for a COM object of size bytes.
+func newComObject(size uintptr) unsafe.Pointer {
+	mem, _, _ := procGlobalAlloc.Call(uintptr(gmemFixed|gmemZeroinit), size)
+	if mem == 0 {
+		return nil
+	}
+	return unsafe.Pointer(mem) //nolint:govet // GlobalAlloc returns non-GC memory
+}
+
+// freeComObject frees an object allocated by newComObject.
+func freeComObject(this uintptr) {
+	procGlobalFree.Call(this)
+}
+
 // --- Minimal inline IDataObject ---
 
 // simpleDataObject implements IDataObject with a single CF_HDROP format.
-// vtblPtr (first field) points to a GlobalAlloc'd vtable — COM reads *this to get it.
+// vtblPtr (first field) points to the shared vtable — COM reads *this to get it.
 type simpleDataObject struct {
 	vtblPtr  uintptr
 	refCount int32
 	hGlobal  uintptr
 }
 
+// newSimpleDataObject returns a data object owning hGlobal, with one
+// reference, or nil if memory is exhausted (hGlobal is then not owned).
 func newSimpleDataObject(hGlobal uintptr) *simpleDataObject {
-	// Allocate vtable in non-GC memory so COM can safely dereference it.
-	vtblMem, _, _ := procGlobalAlloc.Call(uintptr(gmemFixed), 12*unsafe.Sizeof(uintptr(0)))
-	if vtblMem == 0 {
+	initDragVtbls()
+	if dragVtbls.dataObj == 0 {
 		return nil
 	}
-	vtbl := unsafe.Slice((*uintptr)(unsafe.Pointer(vtblMem)), 12) //nolint:govet // GlobalAlloc returns non-GC memory
-	// IUnknown
-	vtbl[0] = syscall.NewCallback(dataObjQueryInterface)
-	vtbl[1] = syscall.NewCallback(dataObjAddRef)
-	vtbl[2] = syscall.NewCallback(dataObjRelease)
-	// IDataObject
-	vtbl[3] = syscall.NewCallback(dataObjGetData)
-	vtbl[4] = syscall.NewCallback(dataObjGetDataHere)
-	vtbl[5] = syscall.NewCallback(dataObjQueryGetData)
-	vtbl[6] = syscall.NewCallback(dataObjGetCanonicalFormatEtc)
-	vtbl[7] = syscall.NewCallback(dataObjSetData)
-	vtbl[8] = syscall.NewCallback(dataObjEnumFormatEtc)
-	vtbl[9] = syscall.NewCallback(dataObjDAdvise)
-	vtbl[10] = syscall.NewCallback(dataObjDUnadvise)
-	vtbl[11] = syscall.NewCallback(dataObjEnumDAdvise)
-
-	obj := &simpleDataObject{
-		vtblPtr:  vtblMem,
-		refCount: 1,
-		hGlobal:  hGlobal,
+	mem := newComObject(unsafe.Sizeof(simpleDataObject{}))
+	if mem == nil {
+		return nil
 	}
-	// Prevent GC from collecting the object while COM holds a reference.
-	runtime.SetFinalizer(obj, nil)
+	obj := (*simpleDataObject)(mem)
+	obj.vtblPtr = dragVtbls.dataObj
+	obj.refCount = 1
+	obj.hGlobal = hGlobal
 	return obj
 }
 
@@ -247,21 +316,20 @@ func dataObjQueryInterface(this, riid, ppvObject uintptr) uintptr {
 // IUnknown::AddRef
 func dataObjAddRef(this uintptr) uintptr {
 	obj := (*simpleDataObject)(unsafe.Pointer(this)) //nolint:govet // COM this pointer cast
-	obj.refCount++
-	return uintptr(obj.refCount)
+	return uintptr(atomic.AddInt32(&obj.refCount, 1))
 }
 
-// IUnknown::Release
+// IUnknown::Release frees the object and its HGLOBAL with the last reference.
 func dataObjRelease(this uintptr) uintptr {
 	obj := (*simpleDataObject)(unsafe.Pointer(this)) //nolint:govet // COM this pointer cast
-	obj.refCount--
-	if obj.refCount <= 0 {
+	n := atomic.AddInt32(&obj.refCount, -1)
+	if n == 0 {
 		if obj.hGlobal != 0 {
 			procGlobalFree.Call(obj.hGlobal)
-			obj.hGlobal = 0
 		}
+		freeComObject(this)
 	}
-	return uintptr(obj.refCount)
+	return uintptr(n)
 }
 
 // IDataObject::GetData
@@ -367,27 +435,20 @@ type formatEnumerator struct {
 	index    int32 // current enumeration position (0 or 1)
 }
 
+// newFormatEnumerator returns an enumerator with one reference, which the
+// caller hands to OLE, or nil if memory is exhausted.
 func newFormatEnumerator() *formatEnumerator {
-	vtblMem, _, _ := procGlobalAlloc.Call(uintptr(gmemFixed), 7*unsafe.Sizeof(uintptr(0)))
-	if vtblMem == 0 {
+	initDragVtbls()
+	if dragVtbls.enumFmt == 0 {
 		return nil
 	}
-	vtbl := unsafe.Slice((*uintptr)(unsafe.Pointer(vtblMem)), 7) //nolint:govet // GlobalAlloc returns non-GC memory
-	// IUnknown
-	vtbl[0] = syscall.NewCallback(enumFmtQueryInterface)
-	vtbl[1] = syscall.NewCallback(enumFmtAddRef)
-	vtbl[2] = syscall.NewCallback(enumFmtRelease)
-	// IEnumFORMATETC
-	vtbl[3] = syscall.NewCallback(enumFmtNext)
-	vtbl[4] = syscall.NewCallback(enumFmtSkip)
-	vtbl[5] = syscall.NewCallback(enumFmtReset)
-	vtbl[6] = syscall.NewCallback(enumFmtClone)
-
-	obj := &formatEnumerator{
-		vtblPtr:  vtblMem,
-		refCount: 1,
+	mem := newComObject(unsafe.Sizeof(formatEnumerator{}))
+	if mem == nil {
+		return nil
 	}
-	runtime.SetFinalizer(obj, nil)
+	obj := (*formatEnumerator)(mem)
+	obj.vtblPtr = dragVtbls.enumFmt
+	obj.refCount = 1
 	return obj
 }
 
@@ -411,14 +472,16 @@ func enumFmtQueryInterface(this, riid, ppvObject uintptr) uintptr {
 
 func enumFmtAddRef(this uintptr) uintptr {
 	obj := (*formatEnumerator)(unsafe.Pointer(this)) //nolint:govet // COM this pointer cast
-	obj.refCount++
-	return uintptr(obj.refCount)
+	return uintptr(atomic.AddInt32(&obj.refCount, 1))
 }
 
 func enumFmtRelease(this uintptr) uintptr {
 	obj := (*formatEnumerator)(unsafe.Pointer(this)) //nolint:govet // COM this pointer cast
-	obj.refCount--
-	return uintptr(obj.refCount)
+	n := atomic.AddInt32(&obj.refCount, -1)
+	if n == 0 {
+		freeComObject(this)
+	}
+	return uintptr(n)
 }
 
 // IEnumFORMATETC::Next — returns the next N FORMATETC entries.
@@ -507,23 +570,20 @@ type simpleDropSource struct {
 	refCount int32
 }
 
+// newSimpleDropSource returns a drop source with one reference, or nil if
+// memory is exhausted.
 func newSimpleDropSource() *simpleDropSource {
-	vtblMem, _, _ := procGlobalAlloc.Call(uintptr(gmemFixed), 5*unsafe.Sizeof(uintptr(0)))
-	if vtblMem == 0 {
+	initDragVtbls()
+	if dragVtbls.dropSrc == 0 {
 		return nil
 	}
-	vtbl := unsafe.Slice((*uintptr)(unsafe.Pointer(vtblMem)), 5) //nolint:govet // GlobalAlloc returns non-GC memory
-	vtbl[0] = syscall.NewCallback(dropSrcQueryInterface)
-	vtbl[1] = syscall.NewCallback(dropSrcAddRef)
-	vtbl[2] = syscall.NewCallback(dropSrcRelease)
-	vtbl[3] = syscall.NewCallback(dropSrcQueryContinueDrag)
-	vtbl[4] = syscall.NewCallback(dropSrcGiveFeedback)
-
-	obj := &simpleDropSource{
-		vtblPtr:  vtblMem,
-		refCount: 1,
+	mem := newComObject(unsafe.Sizeof(simpleDropSource{}))
+	if mem == nil {
+		return nil
 	}
-	runtime.SetFinalizer(obj, nil)
+	obj := (*simpleDropSource)(mem)
+	obj.vtblPtr = dragVtbls.dropSrc
+	obj.refCount = 1
 	return obj
 }
 
@@ -548,14 +608,16 @@ func dropSrcQueryInterface(this, riid, ppvObject uintptr) uintptr {
 
 func dropSrcAddRef(this uintptr) uintptr {
 	obj := (*simpleDropSource)(unsafe.Pointer(this)) //nolint:govet // COM this pointer cast
-	obj.refCount++
-	return uintptr(obj.refCount)
+	return uintptr(atomic.AddInt32(&obj.refCount, 1))
 }
 
 func dropSrcRelease(this uintptr) uintptr {
 	obj := (*simpleDropSource)(unsafe.Pointer(this)) //nolint:govet // COM this pointer cast
-	obj.refCount--
-	return uintptr(obj.refCount)
+	n := atomic.AddInt32(&obj.refCount, -1)
+	if n == 0 {
+		freeComObject(this)
+	}
+	return uintptr(n)
 }
 
 // IDropSource::QueryContinueDrag

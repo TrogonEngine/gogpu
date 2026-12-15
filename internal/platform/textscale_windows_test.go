@@ -5,7 +5,7 @@ package platform
 import (
 	"testing"
 
-	"github.com/gogpu/gogpu/internal/platform/eventqueue"
+	"github.com/trogonengine/platform/internal/platform/eventqueue"
 )
 
 func TestTextPercent(t *testing.T) {
