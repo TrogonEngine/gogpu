@@ -512,7 +512,7 @@ func BenchmarkColorHex(b *testing.B) {
 		b.ReportAllocs()
 		var result Color
 		for b.Loop() {
-			result = Hex(0xFF000080)
+			result = HexA(0xFF000080)
 		}
 		runtime.KeepAlive(result)
 	})

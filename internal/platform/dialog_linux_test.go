@@ -210,7 +210,7 @@ func TestKdialogOpenArgs(t *testing.T) {
 		{
 			name: "multiple files",
 			opts: FileDialogOptions{Multiple: true},
-			want: []string{"--getopenfilenames", "."},
+			want: []string{"--getopenfilenames", ".", "--separate-output"},
 		},
 		{
 			name: "directory",
@@ -400,10 +400,16 @@ func TestKdialogParsePaths(t *testing.T) {
 		{"empty multiple", "", true, nil},
 		{"single path", "/home/user/file.txt", false, []string{"/home/user/file.txt"}},
 		{
-			name:     "multiple space-separated",
-			raw:      "/a/b.txt /c/d.txt",
+			name:     "multiple newline-separated",
+			raw:      "/a/b.txt\n/c/d.txt",
 			multiple: true,
 			want:     []string{"/a/b.txt", "/c/d.txt"},
+		},
+		{
+			name:     "multiple paths with spaces",
+			raw:      "/a/my file.txt\n/c/other doc.txt",
+			multiple: true,
+			want:     []string{"/a/my file.txt", "/c/other doc.txt"},
 		},
 		{
 			name:     "single path not split when multiple=false",

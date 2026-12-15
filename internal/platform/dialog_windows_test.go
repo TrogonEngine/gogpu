@@ -61,3 +61,25 @@ func TestDlgBuildFilterSpec(t *testing.T) {
 		})
 	}
 }
+
+func TestDlgDefaultExtension(t *testing.T) {
+	tests := []struct {
+		name    string
+		filters []FileTypeFilter
+		want    string
+	}{
+		{"no filters", nil, ""},
+		{"dotted", []FileTypeFilter{{Name: "PNG", Extensions: []string{".png", ".apng"}}}, "png"},
+		{"glob", []FileTypeFilter{{Name: "JPEG", Extensions: []string{"*.jpg"}}}, "jpg"},
+		{"bare", []FileTypeFilter{{Name: "Text", Extensions: []string{"txt"}}}, "txt"},
+		{"first filter only", []FileTypeFilter{{Name: "A", Extensions: []string{"a"}}, {Name: "B", Extensions: []string{"b"}}}, "a"},
+		{"skips empty", []FileTypeFilter{{Name: "Go", Extensions: []string{"", ".go"}}}, "go"},
+		{"wildcard", []FileTypeFilter{{Name: "All", Extensions: []string{"*.*"}}}, ""},
+		{"no extensions", []FileTypeFilter{{Name: "None"}}, ""},
+	}
+	for _, tt := range tests {
+		if got := dlgDefaultExtension(tt.filters); got != tt.want {
+			t.Errorf("%s: dlgDefaultExtension = %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}

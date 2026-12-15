@@ -243,6 +243,11 @@ func kdialogOpenArgs(opts FileDialogOptions) []string {
 	if opts.Title != "" {
 		args = append(args, "--title", opts.Title)
 	}
+	if opts.Multiple && !opts.Directory {
+		// One path per line: by default kdialog separates the chosen paths
+		// with spaces, which paths may contain.
+		args = append(args, "--separate-output")
+	}
 	return args
 }
 
@@ -299,14 +304,7 @@ func kdialogParsePaths(raw string, multiple bool) []string {
 	if !multiple {
 		return []string{raw}
 	}
-	fields := strings.Fields(raw)
-	result := make([]string, 0, len(fields))
-	for _, p := range fields {
-		if p != "" {
-			result = append(result, p)
-		}
-	}
-	return result
+	return splitNewlines(raw)
 }
 
 // splitNewlines splits a newline-delimited string into non-empty lines.

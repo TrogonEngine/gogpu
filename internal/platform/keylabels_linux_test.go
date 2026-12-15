@@ -64,7 +64,7 @@ func TestKeyLabels(t *testing.T) {
 		settle(want)
 		for key, label := range want {
 			if got := labels.KeyLabel(key); got != label {
-				t.Errorf("%s: key %v is labelled %q, want %q", name, key, got, label)
+				t.Errorf("%s: key %v is labeled %q, want %q", name, key, got, label)
 			}
 		}
 	}

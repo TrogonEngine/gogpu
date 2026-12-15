@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -34,11 +35,13 @@ const (
 	wmKeydown          = 0x0100
 	wmKeyup            = 0x0101
 	wmChar             = 0x0102
-	wmSysChar          = 0x0106 // System char (AltGr on European keyboards)
+	wmSysChar          = 0x0106 // Character of an Alt+key combination
 	wmUnichar          = 0x0109 // Unicode char from third-party IME
 	unicodeNochar      = 0xFFFF // WM_UNICHAR sentinel: "do you support WM_UNICHAR?"
 	wmSysKeydown       = 0x0104 // System key down (Alt, F10)
 	wmSysKeyup         = 0x0105 // System key up (Alt, F10)
+	wmSysCommand       = 0x0112 // WM_SYSCOMMAND
+	scKeyMenu          = 0xF100 // SC_KEYMENU: menu opened from the keyboard
 	htClient           = 1      // WM_SETCURSOR hit test code for client area
 	idcArrow           = 32512
 	swShowNormal       = 1
@@ -211,9 +214,13 @@ const (
 	// GetWindowLongPtr index
 	gwlStyle = ^uintptr(15) // GWL_STYLE = -16 as unsigned uintptr
 
-	// SetWindowPos hwnd constants for Z-order
-	hwndTopmost   = ^uintptr(0) // HWND_TOPMOST (-1)
-	hwndNotopmost = ^uintptr(1) // HWND_NOTOPMOST (-2)
+	// SetWindowPos hwnd constant for Z-order
+	hwndTop = 0 // HWND_TOP
+
+	// POINTER_PEN_INFO.penMask: which pen fields are valid
+	penMaskPressure = 0x00000001 // PEN_MASK_PRESSURE
+	penMaskTiltX    = 0x00000004 // PEN_MASK_TILT_X
+	penMaskTiltY    = 0x00000008 // PEN_MASK_TILT_Y
 
 	// GetSystemMetrics / MonitorFromWindow constants
 	smCXSizeFrame           = 32 // SM_CXSIZEFRAME
@@ -359,6 +366,8 @@ var (
 	procMonitorFromPoint              = user32.NewProc("MonitorFromPoint")
 	procAdjustWindowRectExForDpi      = user32.NewProc("AdjustWindowRectExForDpi") // Win10 1607+
 	procAdjustWindowRectEx            = user32.NewProc("AdjustWindowRectEx")       // fallback
+	procGetSystemMetricsForDpi        = user32.NewProc("GetSystemMetricsForDpi")   // Win10 1607+
+	procGetMenu                       = user32.NewProc("GetMenu")
 
 	// shcore.dll: GetDpiForMonitor (Windows 8.1+)
 	shcore               = windows.NewLazyDLL("shcore.dll")
@@ -586,6 +595,20 @@ type win32Window struct {
 	modifiers     gpucontext.Modifiers
 	mouseInWindow bool
 	mouseMu       sync.RWMutex // Protects mouse state
+
+	// cursor is the HCURSOR WM_SETCURSOR shows over the client area; 0
+	// hides it. Set from any goroutine, read on the window thread.
+	cursor atomic.Uintptr
+
+	// leftShiftDown and rightShiftDown track the Shift keys reported down,
+	// to release one whose WM_KEYUP Windows drops (window thread only).
+	leftShiftDown  bool
+	rightShiftDown bool
+
+	// dpiChanging is set while WM_DPICHANGED resizes the window, so the
+	// WM_SIZE it causes does not queue a resize ahead of the scale change
+	// (window thread only).
+	dpiChanging bool
 
 	// Frameless window state
 	frameless       bool
@@ -826,22 +849,63 @@ var (
 )
 
 // adjustWindowRectForDpi adjusts r (initially client rect) to include the window frame
-// at the given DPI. Falls back to AdjustWindowRectEx on pre-Win10 1607 systems.
-func adjustWindowRectForDpi(r *rect, style uintptr, dpi uint32) {
+// at the given DPI, and the menu bar when hasMenu is set. Falls back to
+// AdjustWindowRectEx on pre-Win10 1607 systems.
+func adjustWindowRectForDpi(r *rect, style uintptr, hasMenu bool, dpi uint32) {
+	bMenu := uintptr(0)
+	if hasMenu {
+		bMenu = 1
+	}
 	if err := procAdjustWindowRectExForDpi.Find(); err == nil {
 		procAdjustWindowRectExForDpi.Call(
 			uintptr(unsafe.Pointer(r)),
 			style,
-			0, // bMenu = FALSE
+			bMenu,
 			0, // dwExStyle = 0
 			uintptr(dpi))
 	} else {
 		procAdjustWindowRectEx.Call(
 			uintptr(unsafe.Pointer(r)),
 			style,
-			0, // bMenu = FALSE
+			bMenu,
 			0) // dwExStyle = 0
 	}
+}
+
+// outerSizeFromAdjusted returns the outer window size for r, a client rect
+// that started at (0, 0) and was grown by adjustWindowRectForDpi. A frameless
+// window's WM_NCCALCSIZE folds the whole top non-client area (title bar, top
+// frame, menu) into the client area, so its outer height leaves that out.
+func outerSizeFromAdjusted(r rect, frameless bool) (int32, int32) {
+	if frameless {
+		return r.right - r.left, r.bottom
+	}
+	return r.right - r.left, r.bottom - r.top
+}
+
+// outerSizeForPhysicalClient converts a physical client size to the physical
+// outer window size for style at dpi.
+func outerSizeForPhysicalClient(physW, physH int32, style uintptr, hasMenu bool, dpi uint32, frameless bool) (int32, int32) {
+	r := rect{left: 0, top: 0, right: physW, bottom: physH}
+	adjustWindowRectForDpi(&r, style, hasMenu, dpi)
+	return outerSizeFromAdjusted(r, frameless)
+}
+
+// systemMetricForDpi returns GetSystemMetricsForDpi(index, dpi), or the
+// system-DPI GetSystemMetrics value before Windows 10 1607.
+func systemMetricForDpi(index uintptr, dpi uint32) int32 {
+	if err := procGetSystemMetricsForDpi.Find(); err == nil {
+		v, _, _ := procGetSystemMetricsForDpi.Call(index, uintptr(dpi))
+		return int32(v)
+	}
+	v, _, _ := procGetSystemMetrics.Call(index)
+	return int32(v)
+}
+
+// hasMenuBar reports whether hwnd has a menu bar.
+func hasMenuBar(hwnd uintptr) bool {
+	m, _, _ := procGetMenu.Call(hwnd)
+	return m != 0
 }
 
 // dwmBlurBehind mirrors the native DWM_BLURBEHIND structure.
@@ -906,16 +970,12 @@ func (p *windowsPlatform) createWindowWin32(config Config) (*win32Window, error)
 	guessDpi := monitorDpiFromPoint(0, 0, true)
 	guessScale := float64(guessDpi) / 96.0
 
-	// Scale logical → physical and include window frame.
-	outerRect := rect{
-		left:   0,
-		top:    0,
-		right:  int32(float64(config.Width) * guessScale),
-		bottom: int32(float64(config.Height) * guessScale),
-	}
-	adjustWindowRectForDpi(&outerRect, style, guessDpi)
-	physW := outerRect.right - outerRect.left
-	physH := outerRect.bottom - outerRect.top
+	// Scale logical → physical and include window frame. The menu bar, if
+	// any, is set after creation and keeps the client size (applyMenu).
+	physW, physH := outerSizeForPhysicalClient(
+		int32(float64(config.Width)*guessScale),
+		int32(float64(config.Height)*guessScale),
+		style, false, guessDpi, config.Frameless)
 
 	// Create window with pre-scaled outer dimensions.
 	hwnd, _, createErr := procCreateWindowExW.Call(
@@ -940,27 +1000,32 @@ func (p *windowsPlatform) createWindowWin32(config Config) (*win32Window, error)
 	actualDpi := dpiForWindow(hwnd)
 	if actualDpi != guessDpi {
 		actualScale := float64(actualDpi) / 96.0
-		fixRect := rect{
-			left:   0,
-			top:    0,
-			right:  int32(float64(config.Width) * actualScale),
-			bottom: int32(float64(config.Height) * actualScale),
-		}
-		adjustWindowRectForDpi(&fixRect, style, actualDpi)
-		fixW := fixRect.right - fixRect.left
-		fixH := fixRect.bottom - fixRect.top
+		fixW, fixH := outerSizeForPhysicalClient(
+			int32(float64(config.Width)*actualScale),
+			int32(float64(config.Height)*actualScale),
+			style, false, actualDpi, config.Frameless)
 		procSetWindowPos.Call(hwnd, 0, 0, 0,
 			uintptr(fixW), uintptr(fixH),
 			swpNoMove|swpNoZOrder|swpNoActivate)
 	}
 
+	// The id, platform and size limits are set before the window is
+	// registered: the frameless SetWindowPos below already delivers WM_SIZE
+	// and WM_GETMINMAXINFO, whose events and limits must be this window's.
 	w := &win32Window{
 		hwnd:      windows.HWND(hwnd),
+		id:        NewWindowID(),
+		platform:  p,
 		width:     config.Width,
 		height:    config.Height,
+		minWidth:  config.MinWidth,
+		minHeight: config.MinHeight,
+		maxWidth:  config.MaxWidth,
+		maxHeight: config.MaxHeight,
 		frameless: config.Frameless,
 		startTime: time.Now(),
 	}
+	w.cursor.Store(p.cursor)
 
 	// Register window in the map for WndProc routing
 	p.windowMu.Lock()
@@ -1021,12 +1086,6 @@ func (p *windowsPlatform) CreateWindow(config Config) (PlatformWindow, error) {
 	if err != nil {
 		return nil, err
 	}
-	w.id = NewWindowID()
-	w.platform = p
-	w.minWidth = config.MinWidth
-	w.minHeight = config.MinHeight
-	w.maxWidth = config.MaxWidth
-	w.maxHeight = config.MaxHeight
 	if p.primary == nil {
 		p.primary = w
 		// Apply any menu registered via SetApplicationMenu before the window existed.
@@ -1099,9 +1158,24 @@ func (w *win32Window) SetMaxSize(width, height int) {
 	w.sizeMu.Unlock()
 }
 
+// SetCursor sets the cursor WM_SETCURSOR shows over this window's client
+// area. Each window keeps its own, so one window's cursor does not follow
+// the pointer into another.
 func (w *win32Window) SetCursor(cursorID int) {
-	if w.platform != nil {
-		w.platform.SetCursor(cursorID)
+	idc, hide := cursorIDToIDC(cursorID)
+	var cursor uintptr
+	if !hide {
+		cursor, _, _ = procLoadCursorW.Call(0, idc)
+		if cursor == 0 {
+			return
+		}
+	}
+	w.cursor.Store(cursor)
+	w.mouseMu.RLock()
+	inWindow := w.mouseInWindow
+	w.mouseMu.RUnlock()
+	if inWindow {
+		procSetCursor.Call(cursor)
 	}
 }
 
@@ -1160,9 +1234,19 @@ func (w *win32Window) SetFullscreen(fullscreen bool) {
 		return
 	}
 	if fullscreen {
-		// Save current window placement and style for restore.
+		// Save current window placement and style for restore. The
+		// placement keeps SW_SHOWMAXIMIZED, so leaving fullscreen maximizes
+		// the window again.
 		w.savedPlacement.length = uint32(unsafe.Sizeof(w.savedPlacement))
 		procGetWindowPlacement.Call(uintptr(w.hwnd), uintptr(unsafe.Pointer(&w.savedPlacement)))
+
+		// A maximized window keeps WS_MAXIMIZE and its maximized state,
+		// which the monitor-sized SetWindowPos below does not clear:
+		// restore it first, as Chromium does. The saved style is the
+		// restored one; SetWindowPlacement maximizes again on exit.
+		if zoomed, _, _ := procIsZoomed.Call(uintptr(w.hwnd)); zoomed != 0 {
+			procShowWindow.Call(uintptr(w.hwnd), swRestore)
+		}
 		style, _, _ := procGetWindowLongPtrW.Call(uintptr(w.hwnd), gwlStyle)
 		w.savedStyle = uint32(style)
 
@@ -1176,8 +1260,11 @@ func (w *win32Window) SetFullscreen(fullscreen bool) {
 		mi.cbSize = uint32(unsafe.Sizeof(mi))
 		procGetMonitorInfoW.Call(monitor, uintptr(unsafe.Pointer(&mi)))
 
-		// Cover the entire monitor and set topmost.
-		procSetWindowPos.Call(uintptr(w.hwnd), hwndTopmost,
+		// Cover the entire monitor, on top of the normal windows but not
+		// topmost: a topmost fullscreen window would stay above every other
+		// application after Alt+Tab (SDL uses HWND_NOTOPMOST, Chromium
+		// keeps the Z-order).
+		procSetWindowPos.Call(uintptr(w.hwnd), hwndTop,
 			uintptr(mi.rcMonitor.left), uintptr(mi.rcMonitor.top),
 			uintptr(mi.rcMonitor.right-mi.rcMonitor.left),
 			uintptr(mi.rcMonitor.bottom-mi.rcMonitor.top),
@@ -1187,9 +1274,9 @@ func (w *win32Window) SetFullscreen(fullscreen bool) {
 		procSetWindowLongPtrW.Call(uintptr(w.hwnd), gwlStyle, uintptr(w.savedStyle))
 		// Restore window placement (position and size).
 		procSetWindowPlacement.Call(uintptr(w.hwnd), uintptr(unsafe.Pointer(&w.savedPlacement)))
-		// Remove topmost z-order.
-		procSetWindowPos.Call(uintptr(w.hwnd), hwndNotopmost,
-			0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpFrameChanged)
+		// Recompute the frame for the restored style.
+		procSetWindowPos.Call(uintptr(w.hwnd), 0,
+			0, 0, 0, 0, swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged)
 	}
 	w.fullscreen = fullscreen
 }
@@ -1229,32 +1316,8 @@ func (w *win32Window) RequestSize(width, height int) {
 		procShowWindow.Call(uintptr(w.hwnd), swRestore)
 	}
 
-	// Scale logical DIP to physical pixels.
-	dpi := dpiForWindow(uintptr(w.hwnd))
-	scale := float64(dpi) / 96.0
-	physW := int32(float64(width) * scale)
-	physH := int32(float64(height) * scale)
-
-	// Add window frame to get outer dimensions.
-	style, _, _ := procGetWindowLongPtrW.Call(uintptr(w.hwnd), gwlStyle)
-	outerRect := rect{left: 0, top: 0, right: physW, bottom: physH}
-	adjustWindowRectForDpi(&outerRect, style, dpi)
-
-	outerW := uintptr(outerRect.right - outerRect.left)
-	outerH := uintptr(outerRect.bottom - outerRect.top)
-	if w.frameless {
-		// JBR: WM_NCCALCSIZE removes the top NC area (title bar + top frame
-		// + padded border) and folds it into the client area, but
-		// AdjustWindowRect still included it in the outer height. Subtract it
-		// here so the client area matches the requested logical size.
-		cyCaption, _, _ := procGetSystemMetrics.Call(smCYCaption)
-		cyFrame, _, _ := procGetSystemMetrics.Call(smCYSizeFrame)
-		cyPadded, _, _ := procGetSystemMetrics.Call(smCXPaddedBorder)
-		topNC := cyCaption + cyFrame + cyPadded
-		if topNC < outerH {
-			outerH -= topNC
-		}
-	}
+	outW, outH := w.outerSizeForClient(width, height)
+	outerW, outerH := uintptr(outW), uintptr(outH)
 
 	procSetWindowPos.Call(uintptr(w.hwnd), 0, 0, 0,
 		outerW, outerH,
@@ -1351,6 +1414,41 @@ var _ PlatformManager = (*windowsPlatform)(nil)
 // Init implements PlatformManager.Init — process-level initialization only.
 func (p *windowsPlatform) Init() error {
 	return p.initProcess()
+}
+
+// outerSizeForClient converts a logical client size in DIP to the physical
+// outer window size at the window's DPI, frame included.
+func (w *win32Window) outerSizeForClient(width, height int) (int32, int32) {
+	dpi := dpiForWindow(uintptr(w.hwnd))
+	physW, physH := logicalToPhysical(width, height, dpi)
+	return w.outerSizeForPhysicalClientAt(physW, physH, dpi)
+}
+
+// outerSizeForPhysicalClientAt converts a physical client size to the
+// physical outer size at dpi with the window's current style, menu bar and
+// frameless state.
+func (w *win32Window) outerSizeForPhysicalClientAt(physW, physH int32, dpi uint32) (int32, int32) {
+	style, _, _ := procGetWindowLongPtrW.Call(uintptr(w.hwnd), gwlStyle)
+	return outerSizeForPhysicalClient(physW, physH, style, hasMenuBar(uintptr(w.hwnd)), dpi, w.IsFrameless())
+}
+
+// scaleClientSize rescales a physical client size from one DPI to another,
+// rounding to the nearest pixel so that moving back and forth between
+// monitors does not drift the size.
+func scaleClientSize(width, height int, fromDpi, toDpi uint32) (int32, int32) {
+	if fromDpi == 0 {
+		fromDpi = 96
+	}
+	scale := func(v int) int32 {
+		return int32((int64(v)*int64(toDpi) + int64(fromDpi)/2) / int64(fromDpi))
+	}
+	return scale(width), scale(height)
+}
+
+// logicalToPhysical scales a logical size in DIP to physical pixels at dpi.
+func logicalToPhysical(width, height int, dpi uint32) (int32, int32) {
+	scale := float64(dpi) / 96.0
+	return int32(float64(width) * scale), int32(float64(height) * scale)
 }
 
 func (w *win32Window) updateSize() {
@@ -1549,9 +1647,39 @@ func (p *windowsPlatform) PrepareFrame() PrepareFrameResult {
 	}
 }
 
+// Another process (a clipboard manager, a remote desktop client) may hold the
+// clipboard open for a moment, so OpenClipboard is retried briefly, as
+// Chromium's ScopedClipboard does.
+const (
+	clipboardOpenAttempts = 10
+	clipboardOpenDelay    = 5 * time.Millisecond
+)
+
+// retryAttempts calls try up to attempts times, sleeping delay between
+// failed tries, and reports whether a try succeeded.
+func retryAttempts(attempts int, delay time.Duration, sleep func(time.Duration), try func() bool) bool {
+	for i := 0; i < attempts; i++ {
+		if try() {
+			return true
+		}
+		if i < attempts-1 {
+			sleep(delay)
+		}
+	}
+	return false
+}
+
+// openClipboard opens the clipboard for hwnd, retrying while another
+// process holds it.
+func openClipboard(hwnd uintptr) bool {
+	return retryAttempts(clipboardOpenAttempts, clipboardOpenDelay, time.Sleep, func() bool {
+		ret, _, _ := procOpenClipboard.Call(hwnd)
+		return ret != 0
+	})
+}
+
 func (p *windowsPlatform) ClipboardRead() (string, error) {
-	ret, _, _ := procOpenClipboard.Call(uintptr(p.primary.hwnd))
-	if ret == 0 {
+	if !openClipboard(uintptr(p.primary.hwnd)) {
 		return "", fmt.Errorf("OpenClipboard failed")
 	}
 	defer procCloseClipboard.Call()
@@ -1577,8 +1705,7 @@ func (p *windowsPlatform) ClipboardRead() (string, error) {
 }
 
 func (p *windowsPlatform) ClipboardWrite(text string) error {
-	ret, _, _ := procOpenClipboard.Call(uintptr(p.primary.hwnd))
-	if ret == 0 {
+	if !openClipboard(uintptr(p.primary.hwnd)) {
 		return fmt.Errorf("OpenClipboard failed")
 	}
 	defer procCloseClipboard.Call()
@@ -1612,7 +1739,7 @@ func (p *windowsPlatform) ClipboardWrite(text string) error {
 
 	procGlobalUnlock.Call(h)
 
-	ret, _, _ = procSetClipboardData.Call(cfUnicodeText, h)
+	ret, _, _ := procSetClipboardData.Call(cfUnicodeText, h)
 	if ret == 0 {
 		procGlobalFree.Call(h)
 		return fmt.Errorf("SetClipboardData failed")
@@ -1621,42 +1748,41 @@ func (p *windowsPlatform) ClipboardWrite(text string) error {
 	return nil
 }
 
+// SetCursor sets the primary window's cursor.
 func (p *windowsPlatform) SetCursor(cursorID int) {
-	var idc uintptr
-	switch cursorID {
-	case 0:
-		idc = idcArrow // Default
-	case 1:
-		idc = idcHand // Pointer
-	case 2:
-		idc = idcIBeam // Text
-	case 3:
-		idc = idcCross // Crosshair
-	case 4:
-		idc = idcSizeAll // Move
-	case 5:
-		idc = idcSizeNS // ResizeNS
-	case 6:
-		idc = idcSizeWE // ResizeEW
-	case 7:
-		idc = idcSizeNWSE // ResizeNWSE
-	case 8:
-		idc = idcSizeNESW // ResizeNESW
-	case 9:
-		idc = idcNo // NotAllowed
-	case 10:
-		idc = idcWait // Wait
-	case 11: // None -- hide cursor
-		p.cursor = 0
-		procSetCursor.Call(0)
-		return
-	default:
-		idc = idcArrow
+	if p.primary != nil {
+		p.primary.SetCursor(cursorID)
 	}
-	cursor, _, _ := procLoadCursorW.Call(0, idc)
-	if cursor != 0 {
-		p.cursor = cursor
-		procSetCursor.Call(cursor)
+}
+
+// cursorIDToIDC maps a cursor ID to its system cursor resource. hide reports
+// the hidden cursor (ID 11).
+func cursorIDToIDC(cursorID int) (idc uintptr, hide bool) {
+	switch cursorID {
+	case 1:
+		return idcHand, false // Pointer
+	case 2:
+		return idcIBeam, false // Text
+	case 3:
+		return idcCross, false // Crosshair
+	case 4:
+		return idcSizeAll, false // Move
+	case 5:
+		return idcSizeNS, false // ResizeNS
+	case 6:
+		return idcSizeWE, false // ResizeEW
+	case 7:
+		return idcSizeNWSE, false // ResizeNWSE
+	case 8:
+		return idcSizeNESW, false // ResizeNESW
+	case 9:
+		return idcNo, false // NotAllowed
+	case 10:
+		return idcWait, false // Wait
+	case 11:
+		return 0, true // None
+	default:
+		return idcArrow, false // Default
 	}
 }
 
@@ -2123,17 +2249,23 @@ func extractMousePos(lParam uintptr) (x, y float64) {
 	return float64(xRaw), float64(yRaw)
 }
 
-// extractModifiers extracts keyboard modifiers from wParam mouse flags.
+// extractModifiers returns the modifiers of a mouse message: Shift and Ctrl
+// from its wParam flags, the rest (Alt, Super, the locks) from the keyboard
+// state, which the wParam flags do not carry.
 func extractModifiers(wParam uintptr) gpucontext.Modifiers {
-	var mods gpucontext.Modifiers
+	return mouseModifiers(wParam, getKeyModifiers())
+}
+
+// mouseModifiers combines a mouse message's MK_SHIFT/MK_CONTROL flags with
+// the other modifiers of keyMods.
+func mouseModifiers(wParam uintptr, keyMods gpucontext.Modifiers) gpucontext.Modifiers {
+	mods := keyMods &^ (gpucontext.ModShift | gpucontext.ModControl)
 	if wParam&mkShift != 0 {
 		mods |= gpucontext.ModShift
 	}
 	if wParam&mkControl != 0 {
 		mods |= gpucontext.ModControl
 	}
-	// Note: Alt key state not available in mouse wParam,
-	// would need GetKeyState(VK_MENU) for that
 	return mods
 }
 
@@ -2207,6 +2339,56 @@ func (w *win32Window) dispatchKeyEvent(key gpucontext.Key, mods gpucontext.Modif
 		evType = EventKeyUp
 	}
 	w.platform.queueEvent(Event{WindowID: w.id, Type: evType, Key: key, Mods: mods})
+}
+
+// keyMenuAllowed reports whether an SC_KEYMENU system command may reach
+// DefWindowProc: always with a menu bar, and for Alt+Space (lParam ' ', the
+// window menu) without one.
+func keyMenuAllowed(hasMenu bool, lParam uintptr) bool {
+	return hasMenu || lParam == ' '
+}
+
+// noteShiftDown records a Shift key pressed.
+func (w *win32Window) noteShiftDown(key gpucontext.Key) {
+	switch key {
+	case gpucontext.KeyLeftShift:
+		w.leftShiftDown = true
+	case gpucontext.KeyRightShift:
+		w.rightShiftDown = true
+	}
+}
+
+// noteShiftUp records a Shift key released and returns the other Shift key
+// when it is recorded down but no longer held: Windows dropped its WM_KEYUP.
+func (w *win32Window) noteShiftUp(key gpucontext.Key) (gpucontext.Key, bool) {
+	if key != gpucontext.KeyLeftShift && key != gpucontext.KeyRightShift {
+		return gpucontext.KeyUnknown, false
+	}
+	lHeld, _, _ := procGetKeyState.Call(uintptr(vkLShift))
+	rHeld, _, _ := procGetKeyState.Call(uintptr(vkRShift))
+	return strandedShift(key, &w.leftShiftDown, &w.rightShiftDown,
+		int16(lHeld) < 0, int16(rHeld) < 0)
+}
+
+// strandedShift clears the released Shift key's down flag and returns the
+// other Shift key, clearing its flag too, when it is recorded down but not
+// held (leftHeld, rightHeld: the physical state).
+func strandedShift(released gpucontext.Key, leftDown, rightDown *bool, leftHeld, rightHeld bool) (gpucontext.Key, bool) {
+	switch released {
+	case gpucontext.KeyLeftShift:
+		*leftDown = false
+		if *rightDown && !rightHeld {
+			*rightDown = false
+			return gpucontext.KeyRightShift, true
+		}
+	case gpucontext.KeyRightShift:
+		*rightDown = false
+		if *leftDown && !leftHeld {
+			*leftDown = false
+			return gpucontext.KeyLeftShift, true
+		}
+	}
+	return gpucontext.KeyUnknown, false
 }
 
 // Virtual key code constants for keyboard handling.
@@ -2720,6 +2902,48 @@ func (w *win32Window) mouseRelease(wParam uintptr) {
 	}
 }
 
+// heldButton pairs a button with its bit in gpucontext.Buttons.
+type heldButton struct {
+	button gpucontext.Button
+	mask   gpucontext.Buttons
+}
+
+// heldButtonList lists the mouse buttons set in btns, in a fixed order.
+func heldButtonList(btns gpucontext.Buttons) []heldButton {
+	var list []heldButton
+	for _, b := range []heldButton{
+		{gpucontext.ButtonLeft, gpucontext.ButtonsLeft},
+		{gpucontext.ButtonRight, gpucontext.ButtonsRight},
+		{gpucontext.ButtonMiddle, gpucontext.ButtonsMiddle},
+		{gpucontext.ButtonX1, gpucontext.ButtonsX1},
+		{gpucontext.ButtonX2, gpucontext.ButtonsX2},
+	} {
+		if btns&b.mask != 0 {
+			list = append(list, b)
+		}
+	}
+	return list
+}
+
+// releaseHeldButtons queues a PointerUp at the last mouse position for each
+// button still held and clears them. PointerUp rather than PointerCancel:
+// the app's button state only follows up and down.
+func (w *win32Window) releaseHeldButtons() {
+	w.mouseMu.Lock()
+	held := w.buttons
+	x, y := w.mouseX, w.mouseY
+	w.buttons = gpucontext.ButtonsNone
+	w.mouseMu.Unlock()
+	remaining := held
+	for _, b := range heldButtonList(held) {
+		remaining &^= b.mask
+		ev := w.createPointerEvent(gpucontext.PointerUp, b.button, x, y, 0)
+		ev.Buttons = remaining
+		ev.Modifiers = getKeyModifiers()
+		w.dispatchPointerEvent(ev)
+	}
+}
+
 // getPointerID extracts pointer ID from wParam (LOWORD).
 func getPointerID(wParam uintptr) uint32 {
 	return uint32(wParam & 0xFFFF)
@@ -2784,9 +3008,36 @@ func buttonsFromPointerFlags(flags uint32) gpucontext.Buttons {
 	return btns
 }
 
-// buttonFromEventType determines which single button changed for down/up events.
-func buttonFromEventType(eventType gpucontext.PointerEventType, flags uint32) gpucontext.Button {
+// buttonFromPointerChange names the button of a POINTER_BUTTON_CHANGE_TYPE:
+// FIRSTBUTTON_DOWN/UP (1, 2) through FIFTHBUTTON_DOWN/UP (9, 10).
+func buttonFromPointerChange(changeType int32) gpucontext.Button {
+	switch changeType {
+	case 1, 2:
+		return gpucontext.ButtonLeft
+	case 3, 4:
+		return gpucontext.ButtonRight
+	case 5, 6:
+		return gpucontext.ButtonMiddle
+	case 7, 8:
+		return gpucontext.ButtonX1
+	case 9, 10:
+		return gpucontext.ButtonX2
+	default:
+		return gpucontext.ButtonNone
+	}
+}
+
+// buttonFromEventType determines which single button changed for down/up
+// events. The change type names it; on a release the button's flag is
+// already clear, so the flags only serve a press without a change type.
+func buttonFromEventType(eventType gpucontext.PointerEventType, flags uint32, changeType int32) gpucontext.Button {
 	if eventType == gpucontext.PointerDown || eventType == gpucontext.PointerUp {
+		if b := buttonFromPointerChange(changeType); b != gpucontext.ButtonNone {
+			return b
+		}
+		if eventType == gpucontext.PointerUp {
+			return gpucontext.ButtonNone
+		}
 		if flags&pointerFlagFirstButton != 0 {
 			return gpucontext.ButtonLeft
 		}
@@ -2798,6 +3049,24 @@ func buttonFromEventType(eventType gpucontext.PointerEventType, flags uint32) gp
 		}
 	}
 	return gpucontext.ButtonNone
+}
+
+// penValues reads pressure and tilt from a POINTER_PEN_INFO, each only when
+// its penMask bit says the pen reports it; pressure keeps defaultPressure
+// otherwise.
+func penValues(info pointerPenInfo, defaultPressure float32) (pressure, tiltX, tiltY float32) {
+	pressure = defaultPressure
+	if info.penMask&penMaskPressure != 0 {
+		// Pressure: 0-1024 -> 0.0-1.0
+		pressure = float32(info.pressure) / 1024.0
+	}
+	if info.penMask&penMaskTiltX != 0 {
+		tiltX = float32(info.tiltX)
+	}
+	if info.penMask&penMaskTiltY != 0 {
+		tiltY = float32(info.tiltY)
+	}
+	return pressure, tiltX, tiltY
 }
 
 func (w *win32Window) createPointerEventFromWMPointer(
@@ -2839,7 +3108,7 @@ func (w *win32Window) createPointerEventFromWMPointer(
 	pointerType := mapWin32PointerType(info.pointerType)
 	isPrimary := info.pointerFlags&pointerFlagPrimary != 0
 	buttons := buttonsFromPointerFlags(info.pointerFlags)
-	button := buttonFromEventType(eventType, info.pointerFlags)
+	button := buttonFromEventType(eventType, info.pointerFlags, info.buttonChangeType)
 	modifiers := getKeyModifiers()
 
 	// Default pressure
@@ -2856,10 +3125,7 @@ func (w *win32Window) createPointerEventFromWMPointer(
 		var penInfo pointerPenInfo
 		ret, _, _ = procGetPointerPenInfo.Call(uintptr(pointerID), uintptr(unsafe.Pointer(&penInfo)))
 		if ret != 0 {
-			// Pressure: 0-1024 -> 0.0-1.0
-			pressure = float32(penInfo.pressure) / 1024.0
-			tiltX = float32(penInfo.tiltX)
-			tiltY = float32(penInfo.tiltY)
+			pressure, tiltX, tiltY = penValues(penInfo, pressure)
 		}
 	}
 
@@ -2917,17 +3183,25 @@ func wndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) uintptr 
 		w.sizeMu.RLock()
 		minW, minH, maxW, maxH := w.minWidth, w.minHeight, w.maxWidth, w.maxHeight
 		w.sizeMu.RUnlock()
-		if minW > 0 {
-			mmi.ptMinTrackSize.x = int32(minW)
+		// The limits are logical client sizes; MINMAXINFO takes physical
+		// outer sizes.
+		if minW > 0 || minH > 0 {
+			outW, outH := w.outerSizeForClient(minW, minH)
+			if minW > 0 {
+				mmi.ptMinTrackSize.x = outW
+			}
+			if minH > 0 {
+				mmi.ptMinTrackSize.y = outH
+			}
 		}
-		if minH > 0 {
-			mmi.ptMinTrackSize.y = int32(minH)
-		}
-		if maxW > 0 {
-			mmi.ptMaxTrackSize.x = int32(maxW)
-		}
-		if maxH > 0 {
-			mmi.ptMaxTrackSize.y = int32(maxH)
+		if maxW > 0 || maxH > 0 {
+			outW, outH := w.outerSizeForClient(maxW, maxH)
+			if maxW > 0 {
+				mmi.ptMaxTrackSize.x = outW
+			}
+			if maxH > 0 {
+				mmi.ptMaxTrackSize.y = outH
+			}
 		}
 		return 0
 
@@ -2982,10 +3256,11 @@ func wndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) uintptr 
 
 			if ret, _, _ := procIsZoomed.Call(uintptr(w.hwnd)); ret != 0 {
 				// When maximized, add frame border to top to prevent
-				// window from extending above the screen
-				borderY, _, _ := procGetSystemMetrics.Call(smCYSizeFrame)
-				padded, _, _ := procGetSystemMetrics.Call(smCXPaddedBorder)
-				rgrc.top += int32(borderY + padded)
+				// window from extending above the screen. The frame is
+				// measured at the window's DPI, not the system's.
+				dpi := dpiForWindow(uintptr(w.hwnd))
+				rgrc.top += systemMetricForDpi(smCYSizeFrame, dpi) +
+					systemMetricForDpi(smCXPaddedBorder, dpi)
 			}
 			return 0
 		}
@@ -3067,6 +3342,12 @@ func wndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) uintptr 
 		if lParam == 0 && w.frameAction {
 			w.endFrameAction()
 		}
+		// Capture taken away while buttons are held (another window, a
+		// dialog, OLE DoDragDrop): their button-up messages will not come
+		// here, so release them now rather than leave a drag stuck.
+		if lParam != uintptr(hwnd) {
+			w.releaseHeldButtons()
+		}
 
 	case wmMove:
 		// A moved window needs its clip rect and warp-back point again.
@@ -3112,30 +3393,25 @@ func wndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) uintptr 
 		// SDL3 (SDL_windowswindow.c) and GLFW (win32_window.c) both implement this message.
 		newDpi := uint32(wParam)
 		sizeOut := (*win32Size)(unsafe.Pointer(lParam)) //nolint:govet // lParam is SIZE*
-		logW, logH := w.LogicalSize()
-		scale := float64(newDpi) / 96.0
-		outerRect := rect{
-			left:   0,
-			top:    0,
-			right:  int32(float64(logW) * scale),
-			bottom: int32(float64(logH) * scale),
-		}
-		curStyle, _, _ := procGetWindowLongPtrW.Call(uintptr(w.hwnd), gwlStyle)
-		adjustWindowRectForDpi(&outerRect, curStyle, newDpi)
-		sizeOut.cx = outerRect.right - outerRect.left
-		sizeOut.cy = outerRect.bottom - outerRect.top
+		physW, physH := w.PhysicalSize()
+		newW, newH := scaleClientSize(physW, physH, dpiForWindow(uintptr(w.hwnd)), newDpi)
+		sizeOut.cx, sizeOut.cy = w.outerSizeForPhysicalClientAt(newW, newH, newDpi)
 		return 1 // TRUE: we computed the size
 
 	case wmDpiChanged:
 		// Window moved to a monitor with different DPI.
 		// lParam points to a RECT with the suggested new position/size.
 		suggestedRect := (*rect)(unsafe.Pointer(lParam)) //nolint:govet // lParam is RECT*
+		// The WM_SIZE this SetWindowPos sends would queue a resize ahead of
+		// the scale change; the one resize is queued after it, below.
+		w.dpiChanging = true
 		procSetWindowPos.Call(uintptr(w.hwnd), 0,
 			uintptr(suggestedRect.left),
 			uintptr(suggestedRect.top),
 			uintptr(suggestedRect.right-suggestedRect.left),
 			uintptr(suggestedRect.bottom-suggestedRect.top),
 			swpNoZOrder|swpNoActivate)
+		w.dpiChanging = false
 
 		// Update cached client size after DPI-driven resize.
 		w.updateSize()
@@ -3151,9 +3427,11 @@ func wndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) uintptr 
 			Height:      logH,
 		})
 
-		// Queue resize event with new DPI-adjusted dimensions.
+		// Queue resize event with new DPI-adjusted dimensions. It is pushed,
+		// not coalesced: coalescing would overwrite a resize still queued
+		// ahead of the scale change and so deliver it first.
 		physW, physH := w.PhysicalSize()
-		p.queueEvent(Event{
+		p.events.Push(Event{
 			Type:           EventResize,
 			WindowID:       w.id,
 			Width:          logW,
@@ -3161,6 +3439,11 @@ func wndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) uintptr 
 			PhysicalWidth:  physW,
 			PhysicalHeight: physH,
 		})
+		// The WM_SIZE above did not update a locked or confined cursor's
+		// clip rect; outside a move or resize loop, do it here.
+		if !w.InSizeMove() && !w.frameAction && w.cursorMode != 0 {
+			w.applyCursorMode(w.cursorMode)
+		}
 		return 0
 
 	case wmDestroy:
@@ -3205,7 +3488,9 @@ func wndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) uintptr 
 		// Resizing the swapchain during modal causes worse artifacts (flicker between
 		// stretched and correctly-sized frames) because DWM stretches BEFORE our
 		// render can complete.
-		if sizeChanged && !inSizeMove {
+		// While WM_DPICHANGED resizes the window it queues the resize itself,
+		// after the scale change.
+		if sizeChanged && !inSizeMove && !w.dpiChanging {
 			// On Windows, WM_SIZE provides physical pixels (client rect).
 			// Compute logical size from DPI scale for the event.
 			logW, logH := newWidth, newHeight
@@ -3338,23 +3623,16 @@ func wndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) uintptr 
 		mods := getKeyModifiers()
 
 		// Skip if key is unknown (e.g., Ctrl part of AltGr sequence)
-		if key == gpucontext.KeyUnknown {
-			return 0
+		if key != gpucontext.KeyUnknown {
+			w.noteShiftDown(key)
+			w.dispatchKeyEvent(key, mods, true)
 		}
 
-		// Dispatch keyboard event
-		w.dispatchKeyEvent(key, mods, true)
-
-		// For WM_SYSKEYDOWN: let DefWindowProc handle Alt+F4, Alt+Tab
-		// but suppress menu activation on Alt alone
+		// WM_SYSKEYDOWN goes on to DefWindowProc for Alt+F4 (SC_CLOSE) and
+		// the keyboard menu (SC_KEYMENU, which WM_SYSCOMMAND filters).
 		if message == wmSysKeydown {
-			// Alt+F4 should still close the window
-			if wParam == vkF4 && mods&gpucontext.ModAlt != 0 {
-				ret, _, _ := procDefWindowProcW.Call(uintptr(hwnd), uintptr(message), wParam, lParam)
-				return ret
-			}
-			// Suppress other system key behavior (menu activation)
-			return 0
+			ret, _, _ := procDefWindowProcW.Call(uintptr(hwnd), uintptr(message), wParam, lParam)
+			return ret
 		}
 		return 0
 
@@ -3364,21 +3642,46 @@ func wndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) uintptr 
 		mods := getKeyModifiers()
 
 		// Skip if key is unknown (e.g., Ctrl part of AltGr sequence)
-		if key == gpucontext.KeyUnknown {
-			return 0
+		if key != gpucontext.KeyUnknown {
+			w.dispatchKeyEvent(key, mods, false)
+			// With both Shift keys down, Windows sends no WM_KEYUP for the
+			// first one released; release it with the second (GLFW).
+			if other, ok := w.noteShiftUp(key); ok {
+				w.dispatchKeyEvent(other, mods, false)
+			}
 		}
 
-		// Dispatch keyboard event
-		w.dispatchKeyEvent(key, mods, false)
-
-		// For WM_SYSKEYUP: suppress menu activation
+		// Alt or F10 released alone opens the menu bar from DefWindowProc
+		// (SC_KEYMENU, which WM_SYSCOMMAND filters).
+		if message == wmSysKeyup {
+			ret, _, _ := procDefWindowProcW.Call(uintptr(hwnd), uintptr(message), wParam, lParam)
+			return ret
+		}
 		return 0
+
+	case wmSysCommand:
+		// SC_KEYMENU opens the menu bar (Alt, F10, Alt+mnemonic) or the
+		// window menu (Alt+Space). Without a menu bar, Alt or F10 would put
+		// the window into the system menu loop with nothing shown, and an
+		// Alt+letter would beep, so only Alt+Space goes through (GLFW and
+		// SDL block SC_KEYMENU likewise).
+		if wParam&0xFFF0 == scKeyMenu && !keyMenuAllowed(hasMenuBar(uintptr(hwnd)), lParam) {
+			return 0
+		}
 
 	case wmChar, wmSysChar, wmIMEChar:
 		// WM_CHAR/WM_SYSCHAR are generated by TranslateMessage().
 		// wParam is a UTF-16 code unit -- supplementary characters (emoji, CJK)
 		// arrive as two consecutive messages: high surrogate then low surrogate.
 		// Pattern: GLFW 3.4 win32_window.c + Ebiten textinput_windows.go
+		if message == wmSysChar {
+			// Alt+key is a shortcut, not text, as GLFW treats it. AltGr
+			// characters arrive as WM_CHAR. DefWindowProc turns it into
+			// SC_KEYMENU for the menu bar's mnemonics and Alt+Space.
+			w.highSurrogate = 0
+			ret, _, _ := procDefWindowProcW.Call(uintptr(hwnd), uintptr(message), wParam, lParam)
+			return ret
+		}
 		codeUnit := uint16(wParam)
 		// A committed IME result may echo back as WM_CHAR after the composition
 		// ended; it was already delivered through EventIMECompositionEnd.
@@ -3471,7 +3774,7 @@ func wndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) uintptr 
 		// This fixes resize cursor staying after resize ends.
 		hitTest := lParam & 0xFFFF
 		if hitTest == htClient {
-			_, _, _ = procSetCursor.Call(p.cursor)
+			_, _, _ = procSetCursor.Call(w.cursor.Load())
 			return 1 // Cursor was set
 		}
 		// Let Windows handle non-client area cursors
