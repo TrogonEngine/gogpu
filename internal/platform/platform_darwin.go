@@ -10,9 +10,9 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
-	"github.com/gogpu/gogpu/internal/platform/darwin"
-	"github.com/gogpu/gogpu/internal/platform/eventqueue"
 	"github.com/gogpu/gpucontext"
+	"github.com/trogonengine/platform/internal/platform/darwin"
+	"github.com/trogonengine/platform/internal/platform/eventqueue"
 )
 
 // darwinWindow holds all per-window state for a macOS window.
@@ -275,18 +275,67 @@ func (p *darwinPlatform) CreateWindow(config Config) (PlatformWindow, error) {
 	return dw, nil
 }
 
-// PollEvents processes pending macOS events.
+// PollEvents processes pending macOS events and returns the next one.
+// Like WaitEvents, it routes each NSEvent to the window that owns it, so
+// input in a secondary window carries that window's id and coordinates.
 func (p *darwinPlatform) PollEvents() Event {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
+	wins, route := p.eventRouting()
 
-	for _, w := range p.windows {
-		e := w.pollEvents(p.app)
-		if e.Type != EventNone {
+	for _, w := range wins {
+		if e, ok := w.popQueuedEvent(); ok {
+			return e
+		}
+	}
+	if p.app != nil {
+		p.app.PollEventsWithHandler(route)
+	}
+	for _, w := range wins {
+		if e := w.pollEvents(); e.Type != EventNone {
 			return e
 		}
 	}
 	return Event{Type: EventNone}
+}
+
+// eventRouting snapshots the windows and returns a handler that dispatches
+// each NSEvent to the window it came from. Events that carry no NSWindow
+// (keyboard, mouse-exited-screen) go to the key window, else the primary.
+// The platform lock is not held while events are dispatched.
+func (p *darwinPlatform) eventRouting() ([]*darwinWindow, func(darwin.ID, darwin.NSEventType) bool) {
+	p.mu.RLock()
+	keyWin := p.primary
+	for _, w := range p.windows {
+		if w.window != nil && w != p.primary && w.window.IsKeyWindow() {
+			keyWin = w
+			break
+		}
+	}
+	wins := make([]*darwinWindow, len(p.windows))
+	copy(wins, p.windows)
+	p.mu.RUnlock()
+	if keyWin == nil && len(wins) > 0 {
+		keyWin = wins[0]
+	}
+
+	route := func(event darwin.ID, eventType darwin.NSEventType) bool {
+		target := keyWin
+		if nsWin := darwin.GetEventWindow(event); !nsWin.IsNil() {
+			for _, w := range wins {
+				if w.window != nil && w.window.NSID() == nsWin {
+					target = w
+					break
+				}
+			}
+		}
+		if target == nil {
+			return false
+		}
+		target.eventMu.Lock()
+		result := target.handleEvent(event, eventType)
+		target.eventMu.Unlock()
+		return result
+	}
+	return wins, route
 }
 
 // WaitEvents blocks until at least one OS event is available, then processes
@@ -298,36 +347,7 @@ func (p *darwinPlatform) PollEvents() Event {
 // correct window even when a non-key window receives input. Events without an
 // associated NSWindow (key events, system events) fall back to the key window.
 func (p *darwinPlatform) WaitEvents() {
-	p.mu.RLock()
-	keyWin := p.primary
-	for _, w := range p.windows {
-		if w.window != nil && w != p.primary && w.window.IsKeyWindow() {
-			keyWin = w
-			break
-		}
-	}
-	// Snapshot the window list for routing — avoids holding mu during dispatch.
-	wins := make([]*darwinWindow, len(p.windows))
-	copy(wins, p.windows)
-	p.mu.RUnlock()
-
-	// Route each event to the window it came from; fall back to keyWin for
-	// events that carry no NSWindow (e.g. keyboard, mouse-exited-screen).
-	routingHandler := func(event darwin.ID, eventType darwin.NSEventType) bool {
-		target := keyWin
-		if nsWin := darwin.GetEventWindow(event); !nsWin.IsNil() {
-			for _, w := range wins {
-				if w.window != nil && w.window.NSID() == nsWin {
-					target = w
-					break
-				}
-			}
-		}
-		target.eventMu.Lock()
-		result := target.handleEvent(event, eventType)
-		target.eventMu.Unlock()
-		return result
-	}
+	wins, routingHandler := p.eventRouting()
 
 	if p.app != nil {
 		p.app.WaitEventsWithHandler(routingHandler)
@@ -341,9 +361,11 @@ func (p *darwinPlatform) WaitEvents() {
 	}
 
 	// Check for resize after all events have been processed.
-	keyWin.eventMu.Lock()
-	keyWin.checkResize()
-	keyWin.eventMu.Unlock()
+	for _, w := range wins {
+		w.eventMu.Lock()
+		w.checkResize()
+		w.eventMu.Unlock()
+	}
 }
 
 // WakeUp unblocks WaitEvents from any goroutine by posting a synthetic
@@ -710,7 +732,8 @@ func (dw *darwinPlatformWindow) Destroy() {
 	// Destruction handled by platform.Destroy()
 }
 
-func (w *darwinWindow) pollEvents(app *darwin.Application) Event {
+// popQueuedEvent returns an event queued by earlier processing.
+func (w *darwinWindow) popQueuedEvent() (Event, bool) {
 	w.eventMu.Lock()
 	defer w.eventMu.Unlock()
 	if w.window != nil {
@@ -719,16 +742,15 @@ func (w *darwinWindow) pollEvents(app *darwin.Application) Event {
 		// main-thread event loop.
 		w.flushNativeIMEReset(w.window.ContentView())
 	}
+	return w.events.Pop()
+}
 
-	// Return queued event first (from previous processing).
-	if e, ok := w.events.Pop(); ok {
-		return e
-	}
+// pollEvents runs the per-window checks after the OS events were dispatched
+// (close, resize, focus) and returns the next queued event.
+func (w *darwinWindow) pollEvents() Event {
+	w.eventMu.Lock()
+	defer w.eventMu.Unlock()
 
-	// Process OS events with our handler — queues pointer/key/scroll events.
-	if app != nil {
-		app.PollEventsWithHandler(w.handleEvent)
-	}
 	// HID motion that no mouse NSEvent reported yet.
 	w.flushRawMotion()
 
@@ -1038,9 +1060,16 @@ func (w *darwinWindow) handleMacKeyDown(event darwin.ID) {
 		w.dispatchKeyEvent(macKeyCodeToKey(keyCode), w.modifiers, true)
 	}
 	// The enabled path delivers text through insertText:, not NSEvent.characters.
-	if !enabled {
+	if !enabled && keyDownInsertsText(w.modifiers) {
 		w.dispatchCharFromEvent(event)
 	}
+}
+
+// keyDownInsertsText reports whether a key press with mods types its
+// characters. Command+key is a shortcut (Cmd+V pastes, it does not type "v");
+// Control+key yields control characters, which are filtered anyway.
+func keyDownInsertsText(mods gpucontext.Modifiers) bool {
+	return mods&gpucontext.ModSuper == 0
 }
 
 // dispatchPointerEvent pushes a pointer event to the event queue.

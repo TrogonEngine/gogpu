@@ -4,11 +4,11 @@ import (
 	"fmt"
 	"unsafe"
 
-	"github.com/gogpu/gogpu/gmath"
-	"github.com/gogpu/gogpu/internal/compositor"
 	"github.com/gogpu/gpucontext"
 	"github.com/gogpu/gputypes"
-	"github.com/gogpu/wgpu"
+	wgpu "github.com/trogonengine/gpu"
+	"github.com/trogonengine/platform/gmath"
+	"github.com/trogonengine/platform/internal/compositor"
 )
 
 // Context provides drawing operations for a single frame.

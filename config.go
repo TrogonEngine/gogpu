@@ -5,8 +5,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/gogpu/gogpu/gpu/types"
 	"github.com/gogpu/gputypes"
+	"github.com/trogonengine/platform/gpu/types"
 )
 
 const defaultTitle = "GoGPU Application"
@@ -135,6 +135,14 @@ type Config struct {
 
 	// AppName is the application name (displayed in menus).
 	AppName string
+
+	// AppID identifies the application to the desktop: the Wayland
+	// xdg_toplevel app ID and the X11 WM_CLASS of every window. Desktop
+	// shells match it against the desktop entry's file name and its
+	// StartupWMClass to show the right name and icon, so use the
+	// reverse-DNS ID the desktop entry is named after
+	// ("org.example.Game"). Empty uses "gogpu". Ignored outside Linux.
+	AppID string
 
 	// HeaderAlignment controls the position of the title in the OS header bar.
 	// HeaderAlignCenter (default): centers the title (standard macOS behavior).
@@ -455,6 +463,12 @@ func (c Config) WithTabbingIdentifier(id string) Config {
 // WithAppName sets the application name.
 func (c Config) WithAppName(name string) Config {
 	c.AppName = name
+	return c
+}
+
+// WithAppID sets the application ID (see [Config.AppID]).
+func (c Config) WithAppID(id string) Config {
+	c.AppID = id
 	return c
 }
 

@@ -37,6 +37,7 @@ const (
 	vtblDlgSetFileName  = 15
 	vtblDlgSetTitle     = 17
 	vtblDlgGetResult    = 20
+	vtblDlgSetDefExt    = 22 // SetDefaultExtension
 	// IFileOpenDialog additional (index 27)
 	vtblOpenDlgGetResults = 27
 	// IShellItemArray vtable indices (IUnknown=0-2, then array methods)
@@ -176,6 +177,16 @@ func showSaveFileDialog(hwnd uintptr, opts FileDialogOptions) (string, error) {
 		}
 	}
 
+	// Without a default extension a name typed without one is saved as is,
+	// even with a filter such as *.png selected. The dialog appends the
+	// default, and, once filters are set, follows the selected filter.
+	if ext := dlgDefaultExtension(opts.Filters); ext != "" {
+		extW, err := windows.UTF16PtrFromString(ext)
+		if err == nil {
+			syscall.SyscallN(comVtbl(dialog)[vtblDlgSetDefExt], dialog, uintptr(unsafe.Pointer(extW)))
+		}
+	}
+
 	hr, _, _ = syscall.SyscallN(comVtbl(dialog)[vtblDlgShow], dialog, hwnd)
 	if hr == hresultCancelled {
 		return "", nil
@@ -282,6 +293,27 @@ func dlgBuildFilterSpec(exts []string) string {
 		return defaultFilterPattern
 	}
 	return strings.Join(parts, ";")
+}
+
+// dlgDefaultExtension returns the first filter's first extension without the
+// leading "*." or ".", as IFileDialog::SetDefaultExtension takes it, or ""
+// when there is none or it is a wildcard.
+func dlgDefaultExtension(filters []FileTypeFilter) string {
+	if len(filters) == 0 {
+		return ""
+	}
+	for _, e := range filters[0].Extensions {
+		e = strings.TrimPrefix(e, "*")
+		e = strings.TrimPrefix(e, ".")
+		if e == "" {
+			continue
+		}
+		if strings.ContainsAny(e, "*?") {
+			return ""
+		}
+		return e
+	}
+	return ""
 }
 
 // comVtbl returns the vtable of a COM interface pointer.

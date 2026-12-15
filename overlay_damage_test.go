@@ -4,7 +4,7 @@ import (
 	"image"
 	"testing"
 
-	"github.com/gogpu/gogpu/internal/compositor"
+	"github.com/trogonengine/platform/internal/compositor"
 )
 
 // Debug overlays draw outside the content damage, so a frame they drew into

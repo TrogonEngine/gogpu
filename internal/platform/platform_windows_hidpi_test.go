@@ -76,7 +76,7 @@ func TestMonitorDpiFromPoint_NearestMatchesPrimary(t *testing.T) {
 func TestAdjustWindowRectForDpi_OuterLargerThanClient(t *testing.T) {
 	// AdjustWindowRect* must expand a client rect to include window decorations.
 	r := rect{left: 0, top: 0, right: 800, bottom: 600}
-	adjustWindowRectForDpi(&r, wsOverlappedWindow, 96)
+	adjustWindowRectForDpi(&r, wsOverlappedWindow, false, 96)
 	outerW := r.right - r.left
 	outerH := r.bottom - r.top
 	if outerW <= 800 {
@@ -92,11 +92,11 @@ func TestAdjustWindowRectForDpi_FrameGrowsWithDpi(t *testing.T) {
 	// (AdjustWindowRectExForDpi scales frame; AdjustWindowRectEx fallback is flat —
 	// in both cases the invariant ">=" holds.)
 	r96 := rect{0, 0, 100, 100}
-	adjustWindowRectForDpi(&r96, wsOverlappedWindow, 96)
+	adjustWindowRectForDpi(&r96, wsOverlappedWindow, false, 96)
 	frameW96 := (r96.right - r96.left) - 100
 
 	r192 := rect{0, 0, 200, 200} // same logical size × 2 at 192 DPI
-	adjustWindowRectForDpi(&r192, wsOverlappedWindow, 192)
+	adjustWindowRectForDpi(&r192, wsOverlappedWindow, false, 192)
 	frameW192 := (r192.right - r192.left) - 200
 
 	if frameW192 < frameW96 {
@@ -107,7 +107,7 @@ func TestAdjustWindowRectForDpi_FrameGrowsWithDpi(t *testing.T) {
 func TestAdjustWindowRectForDpi_FrameIsPositive(t *testing.T) {
 	for _, dpi := range []uint32{96, 120, 144, 192} {
 		r := rect{0, 0, 0, 0} // zero client
-		adjustWindowRectForDpi(&r, wsOverlappedWindow, dpi)
+		adjustWindowRectForDpi(&r, wsOverlappedWindow, false, dpi)
 		outerW := r.right - r.left
 		outerH := r.bottom - r.top
 		if outerW <= 0 || outerH <= 0 {
@@ -230,7 +230,7 @@ func TestPreScale_OuterDimensionsIncludeFrame(t *testing.T) {
 	physClientW := outerRect.right
 	physClientH := outerRect.bottom
 
-	adjustWindowRectForDpi(&outerRect, wsOverlappedWindow, dpi)
+	adjustWindowRectForDpi(&outerRect, wsOverlappedWindow, false, dpi)
 
 	outerW := outerRect.right - outerRect.left
 	outerH := outerRect.bottom - outerRect.top
@@ -252,7 +252,7 @@ func TestPreScale_PostVerify_SameResultWhenDpiMatches(t *testing.T) {
 	calc := func(d uint32) (int32, int32) {
 		s := float64(d) / 96.0
 		r := rect{0, 0, int32(float64(logW) * s), int32(float64(logH) * s)}
-		adjustWindowRectForDpi(&r, wsOverlappedWindow, d)
+		adjustWindowRectForDpi(&r, wsOverlappedWindow, false, d)
 		return r.right - r.left, r.bottom - r.top
 	}
 
