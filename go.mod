@@ -3,7 +3,7 @@ module github.com/trogonengine/platform
 go 1.27.0
 
 require (
-	github.com/gogpu/gpucontext v0.32.2
+	github.com/gogpu/gpucontext v0.32.3
 	github.com/gogpu/gputypes v0.9.3
 	github.com/trogonengine/goffi v0.6.9-0.20261216030932-c763cf27edd2
 	github.com/trogonengine/gpu v0.0.0-20261216011559-cb526fb349e3

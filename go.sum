@@ -2,8 +2,8 @@ github.com/go-webgpu/goffi v0.6.8 h1:FjNYbHf+zvJXxbRM/PaTqwuhlgzypBNgA12Vo1updQk
 github.com/go-webgpu/goffi v0.6.8/go.mod h1:wfoxNsJkU+5RFbV1kNN1kunhc1lFHuJKK3zpgx08/uM=
 github.com/go-webgpu/webgpu v0.6.0 h1:T+nV1iePjQHo8/Ic/Q/tiUyVsxztZWK2MsD6vKF5/Xw=
 github.com/go-webgpu/webgpu v0.6.0/go.mod h1:tMOy1qAGDVKYfnnmWtMhnnQURSVQcHG/41dCz8Wt/vg=
-github.com/gogpu/gpucontext v0.32.2 h1:TQ6a4nb1TMVeCe+vQuDqS4pwQ6cuoedPjh9+b8aUL/Q=
-github.com/gogpu/gpucontext v0.32.2/go.mod h1:4xHTf48Aqc/z0syWWt6JVPnKKacrlRrqrztDoDAXzJI=
+github.com/gogpu/gpucontext v0.32.3 h1:7Rld9YpRxDv6Fr+oRGciELKT9wT3oZobrVXTf8oxcwM=
+github.com/gogpu/gpucontext v0.32.3/go.mod h1:6Fh2HqEouOg1LLaKZPyyZoXS4QM1SV+DpaJNzjjB800=
 github.com/gogpu/gputypes v0.9.3 h1:bCkDm7S7acm7FdceoJi28PYSm5ybkicS2rVq2aBQ51Y=
 github.com/gogpu/gputypes v0.9.3/go.mod h1:/Y5SzXbo1TI9ILkulcS6B28NY/FinpbZQ9Zv1qffShA=
 github.com/trogonengine/goffi v0.6.9-0.20261216030932-c763cf27edd2 h1:heJZuH6wh493kU6NuhBY/+3XORBCEL7OgQQg/2WIg8Q=
