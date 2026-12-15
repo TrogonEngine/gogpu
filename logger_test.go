@@ -114,3 +114,29 @@ func TestSloggerReturnsCurrentLogger(t *testing.T) {
 		t.Error("slogger() did not return the logger set via SetLogger")
 	}
 }
+
+// gogpu's own log calls must go through SetLogger, not the global slog
+// default, so an app that never calls SetLogger prints nothing.
+func TestRendererLogsThroughPackageLogger(t *testing.T) {
+	var global, pkg bytes.Buffer
+	prevDefault := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&global, nil)))
+	t.Cleanup(func() { slog.SetDefault(prevDefault) })
+	prev := Logger()
+	SetLogger(slog.New(slog.NewTextHandler(&pkg, nil)))
+	t.Cleanup(func() { SetLogger(prev) })
+
+	r, err := NewHeadlessRenderer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Destroy()
+	r.ReleaseInstance()
+
+	if strings.Contains(global.String(), "adapter selected") {
+		t.Errorf("renderer logged to the global slog default:\n%s", global.String())
+	}
+	if !strings.Contains(pkg.String(), "adapter selected") {
+		t.Errorf("renderer did not log to the package logger:\n%s", pkg.String())
+	}
+}

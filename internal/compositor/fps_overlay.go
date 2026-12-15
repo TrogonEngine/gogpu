@@ -3,7 +3,6 @@ package compositor
 import (
 	"fmt"
 	"image"
-	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -189,7 +188,7 @@ func (o *FPSDebugOverlay) logFPS(now time.Time, frameNumber uint64) {
 	}
 	o.lastLog = now
 	stats := o.computeStats()
-	slog.Debug("gogpu: fps",
+	logger().Debug("gogpu: fps",
 		"fps", fmt.Sprintf("%.1f", stats.FPS),
 		"frame_time_avg", fmt.Sprintf("%.1fms", float64(stats.Avg.Microseconds())/1000.0),
 		"min", fmt.Sprintf("%.1fms", float64(stats.Min.Microseconds())/1000.0),
@@ -204,7 +203,7 @@ func (o *FPSDebugOverlay) renderBar(ctx gpucontext.DebugOverlayContext) {
 	if o.OverlayPipeline == nil || !o.Inited {
 		p, err := InitOverlayPipeline(o.Device, o.SurfaceFormat, "FPS", OverlayShaderSource)
 		if err != nil {
-			slog.Error("gogpu: fps overlay pipeline init failed", "err", err)
+			logger().Error("gogpu: fps overlay pipeline init failed", "err", err)
 			return
 		}
 		o.OverlayPipeline = p

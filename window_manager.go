@@ -2,7 +2,6 @@ package gogpu
 
 import (
 	"fmt"
-	"log/slog"
 	"sync"
 
 	"github.com/gogpu/gpucontext"
@@ -89,7 +88,7 @@ func (w *Window) safeOnClose() bool {
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				slog.Warn("gogpu: panic in window close callback",
+				slogger().Warn("gogpu: panic in window close callback",
 					"windowID", w.id, "panic", r)
 				ok = false
 			}
@@ -280,9 +279,9 @@ func (wm *WindowManager) count() int {
 }
 
 // focusedWindow returns the currently focused window, or nil if none.
-// Used by VSync strategy: focused window = Fifo, others = Immediate (ADR-010).
-// Will be called when VSync switching is wired into the multi-window frame loop.
-func (wm *WindowManager) focusedWindow() *Window { //nolint:unused // VSync switching will call this when surface reconfigure is wired
+// Used to hand the IME on when a window closes, and by the VSync strategy:
+// focused window = Fifo, others = Immediate (ADR-010).
+func (wm *WindowManager) focusedWindow() *Window {
 	wm.mu.RLock()
 	defer wm.mu.RUnlock()
 	if wm.focused == 0 {
@@ -390,7 +389,7 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 			ws.width = uint32(pw)  //nolint:gosec // G115: validated positive above
 			ws.height = uint32(ph) //nolint:gosec // G115: validated positive above
 			if cfgErr := ws.configure(a.renderer.device, a.renderer.adapter); cfgErr != nil {
-				slog.Warn("gogpu: failed to configure secondary surface", "err", cfgErr)
+				slogger().Warn("gogpu: failed to configure secondary surface", "err", cfgErr)
 			} else {
 				ws.state = SurfaceConfigured
 			}
@@ -523,6 +522,14 @@ func (a *App) closeSecondaryWindow(id WindowID) {
 			surface.destroy()
 		})
 		w.surface = nil
+	}
+
+	// The IME follows the focus: hand it to the window that keeps the focus
+	// instead of leaving it on (or dropping it from) the closed one.
+	if a.detachIMEWindow(w.platWindow) {
+		if next := a.windowManager.focusedWindow(); next != nil && next.platWindow != nil {
+			a.attachIMEWindow(next.platWindow)
+		}
 	}
 
 	// Destroy the platform window. Hide it first: on Linux the primary

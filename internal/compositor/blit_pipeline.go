@@ -3,7 +3,6 @@ package compositor
 import (
 	"encoding/binary"
 	"fmt"
-	"log/slog"
 	"math"
 
 	"github.com/gogpu/gputypes"
@@ -360,7 +359,7 @@ func (bp *BlitPipeline) BlitToSwapchain(
 	renderPass.Draw(gputypes.DrawArgs{VertexCount: 6, InstanceCount: 1}) // 2 triangles for full-screen quad
 
 	if err := renderPass.End(); err != nil {
-		slog.Error("compositor: blit EndRenderPass failed", "err", err)
+		logger().Error("compositor: blit EndRenderPass failed", "err", err)
 	}
 
 	// Return bind group for deferred release at frame boundary.

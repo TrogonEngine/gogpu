@@ -1065,9 +1065,6 @@ func TestAppOnFocusChaining(t *testing.T) {
 	if result != app {
 		t.Error("OnFocus should return the same App for chaining")
 	}
-	if app.eventSource == nil {
-		t.Error("OnFocus should initialize eventSource")
-	}
 }
 
 func TestAppHasFocus(t *testing.T) {
@@ -1084,16 +1081,16 @@ func TestAppHasFocus(t *testing.T) {
 }
 
 func TestAppOnFocusCallback(t *testing.T) {
-	app := NewApp(DefaultConfig())
+	app := newTestApp()
 
 	var got []bool
 	app.OnFocus(func(focused bool) {
 		got = append(got, focused)
 	})
 
-	app.eventSource.dispatchFocus(true)
-	app.eventSource.dispatchFocus(false)
-	app.eventSource.dispatchFocus(true)
+	for _, focused := range []bool{true, false, true} {
+		app.handleFocusEvent(&platform.Event{Type: platform.EventFocus, Focused: focused})
+	}
 
 	if len(got) != 3 {
 		t.Fatalf("expected 3 focus events, got %d", len(got))
