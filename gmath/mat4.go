@@ -131,7 +131,8 @@ func RotationAxis(axis Vec3, radians float32) Mat4 {
 	}
 }
 
-// Perspective creates a perspective projection matrix.
+// Perspective creates a right-handed perspective projection matrix with the
+// WebGPU clip-space depth range: z = -near maps to depth 0 and z = -far to 1.
 func Perspective(fovY, aspect, near, far float32) Mat4 {
 	f := 1 / float32(math.Tan(float64(fovY/2)))
 	nf := 1 / (near - far)
@@ -139,12 +140,14 @@ func Perspective(fovY, aspect, near, far float32) Mat4 {
 	return Mat4{
 		f / aspect, 0, 0, 0,
 		0, f, 0, 0,
-		0, 0, (far + near) * nf, -1,
-		0, 0, 2 * far * near * nf, 0,
+		0, 0, far * nf, -1,
+		0, 0, far * near * nf, 0,
 	}
 }
 
-// Orthographic creates an orthographic projection matrix.
+// Orthographic creates a right-handed orthographic projection matrix with
+// the WebGPU clip-space depth range: z = -near maps to depth 0 and z = -far
+// to 1.
 func Orthographic(left, right, bottom, top, near, far float32) Mat4 {
 	rl := 1 / (right - left)
 	tb := 1 / (top - bottom)
@@ -153,8 +156,8 @@ func Orthographic(left, right, bottom, top, near, far float32) Mat4 {
 	return Mat4{
 		2 * rl, 0, 0, 0,
 		0, 2 * tb, 0, 0,
-		0, 0, -2 * fn, 0,
-		-(right + left) * rl, -(top + bottom) * tb, -(far + near) * fn, 1,
+		0, 0, -fn, 0,
+		-(right + left) * rl, -(top + bottom) * tb, -near * fn, 1,
 	}
 }
 
