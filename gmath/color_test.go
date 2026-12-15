@@ -43,9 +43,17 @@ func TestHexRGB(t *testing.T) {
 	}
 }
 
+// RRGGBBAA with a zero red byte is not mistaken for RRGGBB.
+func TestHexAZeroRed(t *testing.T) {
+	c := HexA(0x00FF00FF)
+	if c != (Color{R: 0, G: 1, B: 0, A: 1}) {
+		t.Errorf("HexA(0x00FF00FF) = %v, want opaque green", c)
+	}
+}
+
 func TestHexRGBA(t *testing.T) {
 	// Test RGBA hex (0xRRGGBBAA)
-	c := Hex(0xFF000080) // Red with 50% alpha
+	c := HexA(0xFF000080) // Red with 50% alpha
 
 	if !almostEqual(c.R, 1.0) {
 		t.Errorf("Hex R = %f, want 1.0", c.R)

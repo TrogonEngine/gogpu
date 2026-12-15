@@ -18,9 +18,21 @@ func NewWindowID() WindowID {
 	return WindowID(nextWindowID.Add(1))
 }
 
+// DefaultAppID is the application ID of a window whose Config has none.
+const DefaultAppID = "gogpu"
+
+// AppIDOrDefault returns id, or DefaultAppID when id is empty.
+func AppIDOrDefault(id string) string {
+	if id == "" {
+		return DefaultAppID
+	}
+	return id
+}
+
 // Config holds platform-agnostic window configuration.
 type Config struct {
 	Title                string
+	AppID                string // Wayland app ID and X11 WM_CLASS; "" means DefaultAppID
 	Width                int
 	Height               int
 	Resizable            bool

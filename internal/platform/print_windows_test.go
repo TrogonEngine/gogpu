@@ -3,10 +3,13 @@
 package platform
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"reflect"
 	"testing"
+	"unsafe"
 )
 
 func TestShowWindowsPrintDialogCopiesRangesAndReleasesDialogMemory(t *testing.T) {
@@ -85,6 +88,7 @@ func TestShowWindowsPrintDialogCancelReleasesHDCAndMemory(t *testing.T) {
 func TestSpoolWindowsDocumentUsesGDIPassthroughAndCleansUp(t *testing.T) {
 	var callsSeen []string
 	var chunkSizes []int
+	var spooled []byte
 	calls := windowsPrintSyscalls{
 		startDoc: func(_ uintptr, info *printDocInfo) int32 {
 			callsSeen = append(callsSeen, "start-doc")
@@ -94,15 +98,21 @@ func TestSpoolWindowsDocumentUsesGDIPassthroughAndCleansUp(t *testing.T) {
 			return 1
 		},
 		startPage: func(uintptr) int32 { callsSeen = append(callsSeen, "start-page"); return 1 },
-		escape: func(_ uintptr, escape int32, count uint32, input, _ uintptr) int32 {
+		escape: func(_ uintptr, escape int32, count uint32, input unsafe.Pointer, _ uintptr) int32 {
 			if escape != passthroughEscape {
 				t.Fatalf("escape code = %d, want %d", escape, passthroughEscape)
 			}
 			callsSeen = append(callsSeen, "escape")
-			if input == 0 {
+			if input == nil {
 				t.Fatal("PASSTHROUGH input pointer is nil")
 			}
-			chunkSizes = append(chunkSizes, int(count))
+			in := unsafe.Slice((*byte)(input), count)
+			n := int(binary.LittleEndian.Uint16(in))
+			if n+2 != int(count) {
+				t.Fatalf("PASSTHROUGH length prefix = %d, input count = %d", n, count)
+			}
+			chunkSizes = append(chunkSizes, n)
+			spooled = append(spooled, in[2:]...)
 			return int32(count)
 		},
 		endPage:  func(uintptr) int32 { callsSeen = append(callsSeen, "end-page"); return 1 },
@@ -128,6 +138,9 @@ func TestSpoolWindowsDocumentUsesGDIPassthroughAndCleansUp(t *testing.T) {
 	if got != len(want) {
 		t.Fatalf("spooled byte count = %d, want %d", got, len(want))
 	}
+	if !bytes.Equal(spooled, want) {
+		t.Fatal("spooled bytes differ from the document")
+	}
 }
 
 func TestSpoolWindowsDocumentCancellationAbortsBeforeStart(t *testing.T) {
@@ -152,7 +165,7 @@ func TestSpoolWindowsDocumentClearsAbortBeforeDeletingHDC(t *testing.T) {
 	calls := windowsPrintSyscalls{
 		startDoc:  func(uintptr, *printDocInfo) int32 { return 1 },
 		startPage: func(uintptr) int32 { return 1 },
-		escape:    func(uintptr, int32, uint32, uintptr, uintptr) int32 { return 1 },
+		escape:    func(uintptr, int32, uint32, unsafe.Pointer, uintptr) int32 { return 1 },
 		endPage:   func(uintptr) int32 { return 1 },
 		endDoc:    func(uintptr) int32 { return 1 },
 		deleteDC: func(uintptr) int32 {
