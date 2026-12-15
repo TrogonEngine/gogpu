@@ -306,6 +306,9 @@ func (c *Context) CommandEncoder() *wgpu.CommandEncoder {
 		return nil
 	}
 	encoder, err := ws.ensureFrameEncoder()
+	if err != nil && ws.acquireTimedOut {
+		return nil // a skipped frame, which is already logged
+	}
 	if err != nil {
 		slogger().Error("gogpu: shared frame encoder unavailable", "err", err)
 		return nil
@@ -331,7 +334,8 @@ func (c *Context) CommandEncoder() *wgpu.CommandEncoder {
 // This is the universal path for presenting pre-rendered content (e.g., from
 // ggcanvas.Flush) on any backend including software.
 // The tex parameter must be a *gogpu.Texture. Returns an error if tex is nil
-// or not the expected type.
+// or not the expected type, and one matching wgpu.ErrTimeout if the surface had
+// no image in time: nothing was presented, and the app draws another frame.
 func (c *Context) PresentTexture(tex any) error {
 	if tex == nil {
 		return fmt.Errorf("gogpu: PresentTexture called with nil texture")
@@ -356,6 +360,9 @@ func (c *Context) PresentTexture(tex any) error {
 		ws.identityPresent = t
 		ws.hasGPUWork = true
 		return nil
+	}
+	if ws.acquireTimedOut {
+		return errFrameSkipped
 	}
 	return c.renderer.drawTexturedQuad(c.renderer.activeSurface(), t, fullSurfaceQuad(ws))
 }

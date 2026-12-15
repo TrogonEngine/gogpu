@@ -1530,8 +1530,8 @@ func (a *App) renderFrameGPU(frames []windowFrame) {
 		// window (~27% of a core on X11, with no visible frames at all).
 		//
 		// Or a draw call did ask for the swapchain and could not have it
-		// (surface outdated, not yet configured). Demand-driven mode already
-		// consumed the invalidation, so that one does need another frame.
+		// (surface outdated, timed out, not yet configured). Demand-driven mode
+		// already consumed the invalidation, so that one does need another frame.
 		//
 		// ADR-067: overlay-only frame. If the composition texture still holds
 		// content from the previous frame (composView != nil) and an overlay
@@ -1556,11 +1556,7 @@ func (a *App) renderFrameGPU(frames []windowFrame) {
 		// stale). One retry only — looping can livelock a live resize; if still
 		// outdated, request another frame since nothing else reschedules on-demand.
 		if ws.frameStarted && a.renderer.endFrameForSurface(ws) {
-			ws.prepareLazyAcquire()
-			frame.onDraw(newContextForSurface(a.renderer, ws, ws.platWindow.ScaleFactor()))
-			if ws.frameStarted && a.renderer.endFrameForSurface(ws) {
-				a.RequestRedraw()
-			}
+			a.rerenderOutdated(ws, frame.onDraw)
 		}
 
 		// Self-sustaining debug overlay loop (ADR-066, Chromium pattern):
@@ -1603,6 +1599,20 @@ func (a *App) syncFrameSurfaceSize(ws *RenderTarget, physW, physH int) {
 	}
 	if ws.width != width || ws.height != height {
 		a.renderer.ResizeSurface(ws, physW, physH)
+	}
+}
+
+// rerenderOutdated draws a window once more after its present was outdated, and
+// asks for another frame if this one was not shown either.
+func (a *App) rerenderOutdated(ws *RenderTarget, onDraw func(*Context)) {
+	ws.prepareLazyAcquire()
+	onDraw(newContextForSurface(a.renderer, ws, ws.platWindow.ScaleFactor()))
+	owed := ws.acquireFailed // the re-render got no image
+	if ws.frameStarted {
+		owed = a.renderer.endFrameForSurface(ws)
+	}
+	if owed {
+		a.RequestRedraw()
 	}
 }
 
