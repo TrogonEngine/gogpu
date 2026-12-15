@@ -7,7 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 )
+
+// lookPath is exec.LookPath, replaced in tests.
+var lookPath = exec.LookPath
 
 // xdgSoundPath maps SystemSound to XDG Sound Theme file paths.
 // These follow the freedesktop.org Sound Theme Specification.
@@ -66,23 +70,40 @@ func findSoundFile(paths []string) string {
 	return ""
 }
 
-// playerCommand returns the command and args for the best available
-// sound player on the system. It checks paplay (PulseAudio),
-// pw-play (PipeWire), and aplay (ALSA) in order.
-func playerCommand() (string, bool) {
+// playerCommand returns the best available sound player for file. It checks
+// paplay (PulseAudio), pw-play (PipeWire) and aplay (ALSA) in order. paplay
+// and pw-play decode any format libsndfile reads, Ogg Vorbis included; aplay
+// plays only WAV, VOC and AU, and would play anything else as raw noise, so it
+// is skipped for other files.
+func playerCommand(file string) (string, bool) {
 	for _, name := range []string{"paplay", "pw-play", "aplay"} {
-		if _, err := exec.LookPath(name); err == nil {
+		if name == "aplay" && !aplayReads(file) {
+			continue
+		}
+		if _, err := lookPath(name); err == nil {
 			return name, true
 		}
 	}
 	return "", false
 }
 
+// aplayReads reports whether aplay can decode file, by its extension.
+func aplayReads(file string) bool {
+	switch strings.ToLower(filepath.Ext(file)) {
+	case ".wav", ".voc", ".au":
+		return true
+	}
+	return false
+}
+
 func platformPlay(s SystemSound) {
 	// Try canberra-gtk-play first: it respects the user's selected
 	// sound theme and handles XDG sound naming conventions natively.
-	if canberaPath, err := exec.LookPath("canberra-gtk-play"); err == nil {
-		eventID := canberaSoundID(s)
+	eventID := canberaSoundID(s)
+	if eventID == "" {
+		return // no sound for this event, as in the file fallback
+	}
+	if canberaPath, err := lookPath("canberra-gtk-play"); err == nil {
 		cmd := exec.Command(canberaPath, "--id", eventID)
 		cmd.Stdout = nil
 		cmd.Stderr = nil
@@ -99,7 +120,7 @@ func platformPlay(s SystemSound) {
 		return
 	}
 
-	player, ok := playerCommand()
+	player, ok := playerCommand(file)
 	if !ok {
 		return
 	}
@@ -112,9 +133,12 @@ func platformPlay(s SystemSound) {
 	}
 }
 
-// canberaSoundID maps SystemSound to libcanberra/XDG event IDs.
+// canberaSoundID maps SystemSound to libcanberra/XDG event IDs. It returns ""
+// for the navigation sounds, which are silent on Linux.
 func canberaSoundID(s SystemSound) string {
 	switch s {
+	case Focus, MoveNext, MovePrev, GoBack, Hide:
+		return ""
 	case Click, Invoke:
 		return "button-pressed"
 	case Show:
@@ -137,9 +161,9 @@ func platformPlayFile(path string) error {
 		return fmt.Errorf("sound: file not found: %w", err)
 	}
 
-	player, ok := playerCommand()
+	player, ok := playerCommand(path)
 	if !ok {
-		return fmt.Errorf("sound: no audio player found (tried paplay, pw-play, aplay)")
+		return fmt.Errorf("sound: no audio player for %s (tried paplay, pw-play, aplay)", filepath.Base(path))
 	}
 
 	cmd := exec.Command(player, path)

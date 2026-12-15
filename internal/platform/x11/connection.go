@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"os"
 	"strconv"
@@ -297,13 +296,11 @@ func (c *Connection) Close() error {
 	c.closed = true
 	c.mu.Unlock()
 
+	// Waiters in sendRequestWithReply wake on done. Their reply channels are
+	// dropped, not closed: a closed channel would hand them a nil reply.
 	close(c.done)
 
-	// Close pending reply channels
 	c.replyMu.Lock()
-	for _, ch := range c.pendingReplies {
-		close(ch)
-	}
 	c.pendingReplies = nil
 	c.replyMu.Unlock()
 
@@ -388,8 +385,13 @@ func (c *Connection) sendRequestWithReply(data []byte) ([]byte, error) {
 	ch := make(chan []byte, 1)
 
 	c.writeMu.Lock()
-	seq := c.getNextSeq()
 	c.replyMu.Lock()
+	if c.pendingReplies == nil { // closed after the check above
+		c.replyMu.Unlock()
+		c.writeMu.Unlock()
+		return nil, ErrConnectionClosed
+	}
+	seq := c.getNextSeq()
 	c.pendingReplies[seq] = ch
 	c.replyMu.Unlock()
 
@@ -441,7 +443,7 @@ func (c *Connection) readerLoop() {
 	var demuxedEvents, demuxedReplies, demuxedErrors uint64
 
 	defer func() {
-		slog.Debug("x11: connection reader loop exited",
+		logger().Debug("x11: connection reader loop exited",
 			"events", demuxedEvents,
 			"replies", demuxedReplies,
 			"errors", demuxedErrors)
@@ -460,7 +462,7 @@ func (c *Connection) readerLoop() {
 			demuxedErrors++
 			seq := c.seqFromHeader(buf)
 			if !c.dispatchReply(seq, buf) {
-				slog.Warn("x11: asynchronous error", "err", c.parseError(buf))
+				logger().Warn("x11: asynchronous error", "err", c.parseError(buf))
 			}
 
 		case responseType == 1: // Reply (type 1)
@@ -491,7 +493,7 @@ func (c *Connection) readerLoop() {
 
 		total := demuxedEvents + demuxedReplies + demuxedErrors
 		if total%1000 == 0 {
-			slog.Debug("x11: connection demux stats", "events", demuxedEvents, "replies", demuxedReplies, "errors", demuxedErrors)
+			logger().Debug("x11: connection demux stats", "events", demuxedEvents, "replies", demuxedReplies, "errors", demuxedErrors)
 		}
 	}
 }

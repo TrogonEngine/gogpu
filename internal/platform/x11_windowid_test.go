@@ -51,6 +51,13 @@ func TestTranslateX11Event_StampsWindowID(t *testing.T) {
 	}
 }
 
+func TestTranslateX11Event_KeepsForcedClose(t *testing.T) {
+	ev := translateX11Event(x11.PlatformEvent{Type: x11.EventTypeClose, Forced: true}, nil, 3)
+	if ev.Type != EventClose || !ev.Forced {
+		t.Fatalf("translateX11Event = %+v, want forced EventClose", ev)
+	}
+}
+
 // TestTranslateX11Event_DistinctWindowIDsPerWindow guards specifically
 // against the secondary-window case: two windows' events must carry their
 // own distinct WindowID, not both collapse to zero or to the primary's ID.

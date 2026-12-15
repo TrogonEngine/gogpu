@@ -9,7 +9,6 @@ package x11
 
 import (
 	"encoding/binary"
-	"log/slog"
 	"sync"
 )
 
@@ -100,7 +99,7 @@ func (p *Platform) HandleDragSelectionRequest(e *SelectionRequestEvent) {
 			if err == nil {
 				responded = true
 			} else {
-				slog.Warn("x11: drag ChangeProperty failed", "err", err)
+				logger().Warn("x11: drag ChangeProperty failed", "err", err)
 			}
 
 		case p.atoms.Targets:

@@ -12,7 +12,7 @@ import (
 // EventConn is one Wayland connection's side of libwayland's multi-threaded
 // read protocol:
 //
-//	prepare_read → flush → poll the fd → read_events when readable, cancel_read otherwise
+//	flush → prepare_read → poll the fd → read_events when readable, cancel_read otherwise
 //
 // Holding the read intent across the poll is what makes a blocking wait
 // correct. A second thread on the same wl_display (Mesa's Vulkan WSI in gogpu,
@@ -45,9 +45,11 @@ type EventConn interface {
 // connection reports queued events (PrepareRead false) it returns at once, so
 // the caller's dispatch pumps them before the loop sleeps again.
 //
-// No display lock is held during the poll. A render thread inside the Vulkan
-// WSI may hold it while libwayland waits for our read intent; blocking on the
-// lock here would deadlock both threads.
+// No display lock is taken while a read intent is held. A render thread
+// inside the Vulkan WSI may hold the lock while libwayland waits for our read
+// intent; blocking on the lock then would deadlock both threads. So every
+// connection is flushed (under its lock) before any intent is taken: this
+// thread sends nothing between the flush and the poll.
 func WaitForReadable(conns []EventConn, extra []unix.PollFd) {
 	if len(conns) == 0 {
 		if len(extra) > 0 {
@@ -59,6 +61,12 @@ func WaitForReadable(conns []EventConn, extra []unix.PollFd) {
 	fds := make([]unix.PollFd, 0, len(conns)+len(extra))
 	// fdIndex[i] is the poll fd entry of conns[i], or -1 when it has no socket.
 	fdIndex := make([]int, len(conns))
+
+	for _, conn := range conns {
+		if err := conn.FlushConn(); err != nil {
+			return
+		}
+	}
 
 	prepared := 0
 	for i, conn := range conns {
@@ -73,10 +81,6 @@ func WaitForReadable(conns []EventConn, extra []unix.PollFd) {
 			return
 		}
 		prepared++
-		if err := conn.FlushConn(); err != nil {
-			cancelPrepared(conns[:prepared])
-			return
-		}
 	}
 
 	fds = append(fds, extra...)

@@ -227,3 +227,25 @@ func TestVec2String(t *testing.T) {
 		t.Error("String() returned empty string")
 	}
 }
+
+func TestVec2AngleBetweenVectors(t *testing.T) {
+	const pi = float32(math.Pi)
+	tests := []struct {
+		name string
+		a, b Vec2
+		want float32
+	}{
+		{"same direction", Vec2{1, 0}, Vec2{2, 0}, 0},
+		{"perpendicular", Vec2{1, 0}, Vec2{0, 1}, pi / 2},
+		{"perpendicular clockwise", Vec2{1, 0}, Vec2{0, -1}, pi / 2},
+		{"opposite", Vec2{1, 1}, Vec2{-2, -2}, pi},
+		{"45 degrees", Vec2{3, 0}, Vec2{1, 1}, pi / 4},
+		{"symmetric", Vec2{1, 1}, Vec2{3, 0}, pi / 4},
+		{"zero vector", Vec2{}, Vec2{1, 0}, 0},
+	}
+	for _, tt := range tests {
+		if got := tt.a.Angle(tt.b); !almostEqual(got, tt.want) {
+			t.Errorf("%s: %v.Angle(%v) = %v, want %v", tt.name, tt.a, tt.b, got, tt.want)
+		}
+	}
+}

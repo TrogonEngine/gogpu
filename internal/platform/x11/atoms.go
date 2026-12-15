@@ -30,6 +30,12 @@ const (
 	AtomNameClipboard               = "CLIPBOARD"
 	AtomNameTargets                 = "TARGETS"
 	AtomNameGogpuSelection          = "GOGPU_SELECTION"
+	AtomNameTimestamp               = "TIMESTAMP"
+	AtomNameMultiple                = "MULTIPLE"
+	AtomNameText                    = "TEXT"
+	AtomNameIncr                    = "INCR"
+	AtomNameAtomPair                = "ATOM_PAIR"
+	AtomNameTextPlainUTF8           = "text/plain;charset=utf-8"
 )
 
 // InternAtom interns an atom name and returns its ID.
@@ -193,6 +199,14 @@ type StandardAtoms struct {
 	Clipboard               Atom // CLIPBOARD selection atom (not XA_PRIMARY)
 	Targets                 Atom // TARGETS atom for selection target negotiation
 	GogpuSelection          Atom // Property name for clipboard data transfer
+
+	// Selection targets and types (ICCCM 2.6).
+	Timestamp     Atom
+	Multiple      Atom
+	Text          Atom
+	Incr          Atom
+	AtomPair      Atom
+	TextPlainUTF8 Atom
 }
 
 // InternStandardAtoms interns all standard atoms needed for windowing.
@@ -304,6 +318,19 @@ func (c *Connection) InternStandardAtoms() (*StandardAtoms, error) {
 	atoms.NetWMIcon, err = c.InternAtom(AtomNameNetWMIcon, false)
 	if err != nil {
 		return nil, err
+	}
+
+	for name, dst := range map[string]*Atom{
+		AtomNameTimestamp:     &atoms.Timestamp,
+		AtomNameMultiple:      &atoms.Multiple,
+		AtomNameText:          &atoms.Text,
+		AtomNameIncr:          &atoms.Incr,
+		AtomNameAtomPair:      &atoms.AtomPair,
+		AtomNameTextPlainUTF8: &atoms.TextPlainUTF8,
+	} {
+		if *dst, err = c.InternAtom(name, false); err != nil {
+			return nil, err
+		}
 	}
 
 	return atoms, nil

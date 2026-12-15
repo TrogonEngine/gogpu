@@ -40,6 +40,7 @@ type dragSourceState struct {
 	source    uintptr // wl_data_source* for this drag (or 0)
 	paths     []string
 	done      func(result int) // 0=canceled, 1=copy, 2=move
+	action    uint32           // last wl_data_source.action (dnd_action bits)
 	completed bool
 }
 
@@ -57,20 +58,56 @@ var (
 
 func initDragSourceListeners() {
 	dragSourceListenerOnce.Do(func() {
-		// wl_data_source events for drag source:
 		// event 0: target(mime_type) — ignored
 		dragSourceListener[0] = ffi.NewCallback(dragSourceTargetCb)
 		// event 1: send(mime_type, fd) — write data to fd
 		dragSourceListener[1] = ffi.NewCallback(dragSourceSendCb)
 		// event 2: canceled — drag canceled
 		dragSourceListener[2] = ffi.NewCallback(dragSourceCancelledCb)
-		// Events 3-5 are v3 extensions. We register 3 to cover dnd_finished
-		// but the actual interface only has 3 events. The clipboard source
-		// interface has 3 events; for drag source v3 adds dnd_finished, action,
-		// and dnd_drop_performed as additional events. We handle them via the
-		// same 3-event listener array (the compositor won't deliver events
-		// past the declared EventCount).
+		// event 3 (v3): dnd_drop_performed — the target may still cancel
+		dragSourceListener[3] = ffi.NewCallback(dataSourceIgnoreCb)
+		// event 4 (v3): dnd_finished — the target took the data
+		dragSourceListener[4] = ffi.NewCallback(dragSourceFinishedCb)
+		// event 5 (v3): action(dnd_action) — the action the drop will use
+		dragSourceListener[5] = ffi.NewCallback(dragSourceActionCb)
 	})
+}
+
+// dndActionMove matches wl_data_device_manager.dnd_action.move (value 2);
+// dndActionCopy is declared with the drop target in libwayland_dnd.go.
+const dndActionMove = 2
+
+// dragSourceActionCb: void(data, wl_data_source, dnd_action)
+func dragSourceActionCb(data, source, action uintptr) {
+	activeDragSource.mu.Lock()
+	activeDragSource.action = uint32(action)
+	activeDragSource.mu.Unlock()
+}
+
+// dragSourceFinishedCb: void(data, wl_data_source)
+// The target finished with the drop; the source is no longer used.
+func dragSourceFinishedCb(data, source uintptr) {
+	activeDragSource.mu.Lock()
+	doneFn := activeDragSource.done
+	action := activeDragSource.action
+	activeDragSource.source = 0
+	activeDragSource.paths = nil
+	activeDragSource.done = nil
+	activeDragSource.completed = true
+	activeDragSource.mu.Unlock()
+
+	if h := clipboardCallbackHandle; h != nil {
+		h.marshalVoid(source, 1) // wl_data_source.destroy (opcode 1)
+		h.proxyDestroy(source)
+	}
+
+	if doneFn != nil {
+		result := 1 // copy
+		if action == dndActionMove {
+			result = 2
+		}
+		doneFn(result)
+	}
 }
 
 // dragSourceTargetCb: void(data, wl_data_source, mime_type)
@@ -170,11 +207,18 @@ func (h *LibwaylandHandle) StartDragSource(paths []string, done func(result int)
 	h.marshalVoid(source, 0, uintptr(unsafe.Pointer(&mimeBuf[0]))) // offer: opcode 0
 	pinner.Unpin()
 
+	// A v3 drag source must state its actions before start_drag; the files
+	// are offered for copying.
+	if h.clipboardMgrVersion >= 3 {
+		h.marshalVoid(source, 2, dndActionCopy) // set_actions: opcode 2
+	}
+
 	// Store drag state.
 	activeDragSource.mu.Lock()
 	activeDragSource.source = source
 	activeDragSource.paths = paths
 	activeDragSource.done = done
+	activeDragSource.action = 0
 	activeDragSource.completed = false
 	activeDragSource.mu.Unlock()
 

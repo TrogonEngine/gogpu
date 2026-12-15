@@ -63,15 +63,17 @@ func (rl *RenderLoop) HasPendingResize() bool {
 }
 
 // RunOnRenderThread executes f on the render thread and returns the result.
-// This blocks until f completes.
-func (rl *RenderLoop) RunOnRenderThread(f func() any) any {
+// This blocks until f completes. Returns ErrStopped, without running f,
+// if the render thread is stopped.
+func (rl *RenderLoop) RunOnRenderThread(f func() any) (any, error) {
 	return rl.renderThread.Call(f)
 }
 
 // RunOnRenderThreadVoid executes f on the render thread and waits for completion.
-// Use when no return value is needed.
-func (rl *RenderLoop) RunOnRenderThreadVoid(f func()) {
-	rl.renderThread.CallVoid(f)
+// Use when no return value is needed. Returns ErrStopped, without running
+// f, if the render thread is stopped.
+func (rl *RenderLoop) RunOnRenderThreadVoid(f func()) error {
+	return rl.renderThread.CallVoid(f)
 }
 
 // RunOnRenderThreadAsync executes f on the render thread without waiting.

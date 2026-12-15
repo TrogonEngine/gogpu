@@ -232,9 +232,9 @@ var selectors struct {
 	setTabbingIdentifier SEL
 
 	// Window size constraints
-	setMinSize     SEL
-	setMaxSize     SEL
-	setContentSize SEL
+	setContentMinSize SEL
+	setContentMaxSize SEL
+	setContentSize    SEL
 
 	// NSDragging protocol (drag-and-drop)
 	draggingLocation        SEL
@@ -502,8 +502,8 @@ func initSelectors() {
 		selectors.setTabbingIdentifier = RegisterSelector("setTabbingIdentifier:")
 
 		// Window size constraints
-		selectors.setMinSize = RegisterSelector("setMinSize:")
-		selectors.setMaxSize = RegisterSelector("setMaxSize:")
+		selectors.setContentMinSize = RegisterSelector("setContentMinSize:")
+		selectors.setContentMaxSize = RegisterSelector("setContentMaxSize:")
 		selectors.setContentSize = RegisterSelector("setContentSize:")
 
 		// NSDragging protocol (drag-and-drop)

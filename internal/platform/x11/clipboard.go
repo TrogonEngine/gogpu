@@ -3,6 +3,7 @@
 package x11
 
 import (
+	"encoding/binary"
 	"fmt"
 	"time"
 )
@@ -16,14 +17,18 @@ func (p *Platform) ClipboardWrite(text string) error {
 	}
 
 	window := p.primary.window
+	// ICCCM 2.1: ownership is taken with a real timestamp, so a stale
+	// SelectionClear from an earlier ownership can be told apart.
+	now := Timestamp(p.lastEventTime.Load())
 
 	p.clipboardMu.Lock()
 	p.clipboardText = text
 	p.ownsClipboard = true
+	p.clipboardOwnTime = now
 	p.clipboardMu.Unlock()
 
 	// Take ownership of CLIPBOARD selection
-	if err := p.conn.SetSelectionOwner(p.atoms.Clipboard, window, 0); err != nil {
+	if err := p.conn.SetSelectionOwner(p.atoms.Clipboard, window, now); err != nil {
 		return fmt.Errorf("x11: clipboard SetSelectionOwner: %w", err)
 	}
 
@@ -40,7 +45,7 @@ func (p *Platform) ClipboardWrite(text string) error {
 	}
 
 	// Also take PRIMARY for middle-click paste (best effort)
-	_ = p.conn.SetSelectionOwner(AtomPrimary, window, 0)
+	_ = p.conn.SetSelectionOwner(AtomPrimary, window, now)
 
 	if err := p.conn.Flush(); err != nil {
 		return fmt.Errorf("x11: clipboard flush: %w", err)
@@ -78,7 +83,7 @@ func (p *Platform) ClipboardRead() (string, error) {
 		p.atoms.Clipboard,
 		p.atoms.UTF8String,
 		p.atoms.GogpuSelection,
-		0, // CurrentTime
+		Timestamp(p.lastEventTime.Load()),
 	); err != nil {
 		return "", fmt.Errorf("x11: clipboard ConvertSelection: %w", err)
 	}
@@ -131,20 +136,88 @@ func (p *Platform) ClipboardRead() (string, error) {
 		}
 	}
 
-	// Read the converted text from our property
-	data, _, _, err := p.conn.GetProperty(
-		window,
-		p.atoms.GogpuSelection,
-		p.atoms.UTF8String,
-		0,     // offset
-		65536, // max length (256KB)
-		true,  // delete after read
-	)
+	data, err := p.readSelectionProperty(window)
 	if err != nil {
-		return "", fmt.Errorf("x11: clipboard GetProperty: %w", err)
+		return "", err
+	}
+	return string(data), nil
+}
+
+// selectionChunkTimeout bounds the wait for each chunk of an INCR transfer.
+var selectionChunkTimeout = time.Second
+
+// readSelectionProperty reads and deletes the converted selection from our
+// property: the whole value however long, and INCR transfers (ICCCM 2.7.2),
+// which owners use for large data.
+func (p *Platform) readSelectionProperty(window ResourceID) ([]byte, error) {
+	data, typ, err := p.readWholeProperty(window, p.atoms.GogpuSelection)
+	if err != nil {
+		return nil, fmt.Errorf("x11: clipboard GetProperty: %w", err)
+	}
+	if typ != p.atoms.Incr || p.atoms.Incr == AtomNone {
+		return data, nil
 	}
 
-	return string(data), nil
+	// Deleting the INCR property (done by the read) starts the transfer: the
+	// owner writes each chunk to the property and waits for us to delete it,
+	// and a zero-length chunk ends it.
+	var out []byte
+	for {
+		if err := p.waitPropertyNewValue(window, p.atoms.GogpuSelection); err != nil {
+			return nil, err
+		}
+		chunk, _, err := p.readWholeProperty(window, p.atoms.GogpuSelection)
+		if err != nil {
+			return nil, fmt.Errorf("x11: clipboard INCR chunk: %w", err)
+		}
+		if len(chunk) == 0 {
+			return out, nil
+		}
+		out = append(out, chunk...)
+	}
+}
+
+// readWholeProperty reads a property of any type in full and deletes it.
+func (p *Platform) readWholeProperty(window ResourceID, property Atom) ([]byte, Atom, error) {
+	const longsPerRead = 1 << 16 // 256 KiB per reply
+	var out []byte
+	var offset uint32
+	for {
+		// The server deletes the property only once nothing is left after
+		// the part read, so asking for deletion on every read is safe.
+		data, typ, _, after, err := p.conn.getProperty(window, property, AtomNone /* AnyPropertyType */, offset, longsPerRead, true)
+		if err != nil {
+			return nil, AtomNone, err
+		}
+		out = append(out, data...)
+		if after == 0 || len(data) == 0 {
+			return out, typ, nil
+		}
+		offset += uint32(len(data) / 4)
+	}
+}
+
+// waitPropertyNewValue pumps events until property gets a new value on
+// window, queueing the unrelated events it reads for PollEvents.
+func (p *Platform) waitPropertyNewValue(window ResourceID, property Atom) error {
+	deadline := time.Now().Add(selectionChunkTimeout)
+	for time.Now().Before(deadline) {
+		event, err := p.conn.PollEventTimeout(50 * time.Millisecond)
+		if err != nil {
+			return fmt.Errorf("x11: clipboard poll error: %w", err)
+		}
+		if event == nil {
+			continue
+		}
+		if e, ok := event.(*PropertyNotifyEvent); ok && e.Window == window && e.Atom == property {
+			if e.State == propertyNewValue {
+				return nil
+			}
+			continue
+		}
+		p.queueUnrelatedEvent(event)
+	}
+	return fmt.Errorf("x11: clipboard INCR transfer timed out")
 }
 
 // handleSelectionClear is called when another application takes ownership
@@ -152,7 +225,10 @@ func (p *Platform) ClipboardRead() (string, error) {
 func (p *Platform) handleSelectionClear(e *SelectionClearEvent) {
 	if e.Selection == p.atoms.Clipboard {
 		p.clipboardMu.Lock()
-		p.ownsClipboard = false
+		// A clear older than our ownership is for an earlier one.
+		if e.Time == 0 || p.clipboardOwnTime == 0 || e.Time >= p.clipboardOwnTime {
+			p.ownsClipboard = false
+		}
 		p.clipboardMu.Unlock()
 	}
 }
@@ -167,32 +243,19 @@ func (p *Platform) handleSelectionRequest(e *SelectionRequestEvent) {
 		property = e.Target
 	}
 
-	responded := false
-
 	p.clipboardMu.Lock()
 	text := p.clipboardText
 	owns := p.ownsClipboard
+	ownTime := p.clipboardOwnTime
 	p.clipboardMu.Unlock()
 
+	responded := false
 	if owns {
-		switch e.Target {
-		case p.atoms.Targets:
-			// Respond with list of supported targets
-			responded = p.sendTargetsList(e.Requestor, property)
-
-		case p.atoms.UTF8String:
-			// Respond with clipboard text as UTF-8
-			err := p.conn.ChangeProperty(
-				e.Requestor,
-				property,
-				p.atoms.UTF8String,
-				8, // format: 8-bit bytes
-				PropModeReplace,
-				[]byte(text),
-			)
-			if err == nil {
-				responded = true
-			}
+		if e.Target == p.atoms.Multiple && p.atoms.Multiple != AtomNone {
+			// MULTIPLE needs a property naming the target/property pairs.
+			responded = e.Property != AtomNone && p.convertMultiple(e.Requestor, e.Property, text, ownTime)
+		} else {
+			responded = p.convertSelectionTarget(e.Requestor, e.Target, property, text, ownTime)
 		}
 	}
 
@@ -200,22 +263,80 @@ func (p *Platform) handleSelectionRequest(e *SelectionRequestEvent) {
 	p.sendSelectionNotify(e, property, responded)
 }
 
-// sendTargetsList writes the TARGETS atom list to the requestor's property.
-func (p *Platform) sendTargetsList(requestor ResourceID, property Atom) bool {
-	// Two targets: TARGETS itself and UTF8_STRING
-	targets := make([]byte, 8)
-	putUint32LE(targets[0:4], uint32(p.atoms.Targets))
-	putUint32LE(targets[4:8], uint32(p.atoms.UTF8String))
+// selectionTargets lists the targets the clipboard is served as.
+func (p *Platform) selectionTargets() []Atom {
+	targets := []Atom{p.atoms.Targets, p.atoms.Timestamp, p.atoms.Multiple,
+		p.atoms.UTF8String, p.atoms.TextPlainUTF8, p.atoms.Text, AtomString}
+	out := targets[:0]
+	for _, t := range targets {
+		if t != AtomNone {
+			out = append(out, t)
+		}
+	}
+	return out
+}
 
-	err := p.conn.ChangeProperty(
-		requestor,
-		property,
-		AtomAtom, // type = ATOM
-		32,       // format: 32-bit atoms
-		PropModeReplace,
-		targets,
+// convertSelectionTarget writes text converted to target into property on
+// requestor, and reports whether target is one it serves.
+func (p *Platform) convertSelectionTarget(requestor ResourceID, target, property Atom, text string, ownTime Timestamp) bool {
+	var (
+		typ    Atom
+		format uint8 = 8
+		data   []byte
 	)
-	return err == nil
+	switch target {
+	case AtomNone:
+		return false
+	case p.atoms.Targets:
+		typ, format = AtomAtom, 32
+		for _, t := range p.selectionTargets() {
+			data = binary.LittleEndian.AppendUint32(data, uint32(t))
+		}
+	case p.atoms.Timestamp:
+		typ, format = AtomInteger, 32
+		data = binary.LittleEndian.AppendUint32(nil, uint32(ownTime))
+	case p.atoms.UTF8String, p.atoms.TextPlainUTF8:
+		typ, data = target, []byte(text)
+	case p.atoms.Text:
+		// TEXT lets the owner pick the encoding (ICCCM 2.7.1).
+		typ, data = p.atoms.UTF8String, []byte(text)
+	case AtomString:
+		typ, data = AtomString, latin1(text)
+	default:
+		return false
+	}
+	return p.conn.ChangeProperty(requestor, property, typ, format, PropModeReplace, data) == nil
+}
+
+// convertMultiple serves a MULTIPLE request: property on requestor holds
+// (target, property) atom pairs; each pair is converted, and the property
+// atom of a pair that cannot be is replaced by None (ICCCM 2.6.2).
+func (p *Platform) convertMultiple(requestor ResourceID, property Atom, text string, ownTime Timestamp) bool {
+	pairs, _, _, err := p.conn.GetProperty(requestor, property, AtomNone, 0, 1<<16, false)
+	if err != nil || len(pairs)%8 != 0 {
+		return false
+	}
+	for i := 0; i+8 <= len(pairs); i += 8 {
+		target := Atom(binary.LittleEndian.Uint32(pairs[i:]))
+		prop := Atom(binary.LittleEndian.Uint32(pairs[i+4:]))
+		if target == p.atoms.Multiple || !p.convertSelectionTarget(requestor, target, prop, text, ownTime) {
+			binary.LittleEndian.PutUint32(pairs[i+4:], uint32(AtomNone))
+		}
+	}
+	return p.conn.ChangeProperty(requestor, property, p.atoms.AtomPair, 32, PropModeReplace, pairs) == nil
+}
+
+// latin1 encodes text as ISO 8859-1, the encoding of the STRING type;
+// characters outside it become '?'.
+func latin1(text string) []byte {
+	out := make([]byte, 0, len(text))
+	for _, r := range text {
+		if r > 0xFF {
+			r = '?'
+		}
+		out = append(out, byte(r))
+	}
+	return out
 }
 
 // sendSelectionNotify sends a SelectionNotify event back to the requestor.

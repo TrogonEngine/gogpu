@@ -260,21 +260,28 @@ func (id ID) nextEventMatchingMask(mask NSEventMask, date ID, mode ID, dequeue b
 // to unblock WaitEvents. This is thread-safe and can be called from any goroutine.
 // It is the standard Cocoa pattern used by GLFW, winit, SDL, and Qt to wake
 // the main event loop.
+//
+// The event is autoreleased, and a goroutine has no autorelease pool of its
+// own: the call runs in a pool of its own (RunInFramePool, which also keeps
+// the goroutine on one OS thread until the pool is drained), or each wake-up
+// from a worker would leak an NSEvent.
 func (a *Application) PostEmptyEvent() {
 	if !a.initialized || a.nsApp.IsNil() {
 		return
 	}
 
-	// Create synthetic event:
-	// [NSEvent otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:]
-	event := createApplicationDefinedEvent()
-	if event.IsNil() {
-		return
-	}
+	RunInFramePool(func() {
+		// Create synthetic event:
+		// [NSEvent otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:]
+		event := createApplicationDefinedEvent()
+		if event.IsNil() {
+			return
+		}
 
-	// [NSApp postEvent:event atStart:YES]
-	// postEvent:atStart: is thread-safe per Apple documentation.
-	msgSend(a.nsApp, selectors.postEventAtStart, event.Ptr(), uintptr(1))
+		// [NSApp postEvent:event atStart:YES]
+		// postEvent:atStart: is thread-safe per Apple documentation.
+		msgSend(a.nsApp, selectors.postEventAtStart, event.Ptr(), uintptr(1))
+	})
 }
 
 // createApplicationDefinedEvent creates an NSEventTypeApplicationDefined event

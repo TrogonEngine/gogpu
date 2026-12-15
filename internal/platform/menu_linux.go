@@ -72,6 +72,49 @@ type linuxMenuState struct {
 	actions        sync.Map      // map[int32]func() — dispatched on Event("clicked")
 
 	conn *dbusConn // nil until tryStart succeeds
+
+	// Clicked actions run on the app's main thread, as on the other
+	// platforms: the D-Bus goroutine queues them and wakes the main loop,
+	// whose PollEvents runs them. Without a main loop attached they run on
+	// their own goroutine.
+	pendingMu sync.Mutex
+	pending   []func()
+	wake      func() // the platform's WakeUp; nil until attachMainLoop
+}
+
+// attachMainLoop makes clicked actions run from runPending, called by the
+// platform's PollEvents; wake must unblock its WaitEvents.
+func (m *linuxMenuState) attachMainLoop(wake func()) {
+	m.pendingMu.Lock()
+	m.wake = wake
+	m.pendingMu.Unlock()
+}
+
+// dispatch runs a clicked action on the main loop.
+func (m *linuxMenuState) dispatch(fn func()) {
+	m.pendingMu.Lock()
+	wake := m.wake
+	if wake != nil {
+		m.pending = append(m.pending, fn)
+	}
+	m.pendingMu.Unlock()
+	if wake == nil {
+		go fn()
+		return
+	}
+	wake()
+}
+
+// runPending runs the actions queued since the last call. Call it from the
+// main thread only.
+func (m *linuxMenuState) runPending() {
+	m.pendingMu.Lock()
+	fns := m.pending
+	m.pending = nil
+	m.pendingMu.Unlock()
+	for _, fn := range fns {
+		fn()
+	}
 }
 
 // newLinuxMenuState allocates a menu state. The D-Bus server is not started
@@ -548,7 +591,7 @@ func (m *linuxMenuState) handleEvent(args []byte) {
 		return
 	}
 	if fn, ok := m.actions.Load(int32(idRaw)); ok {
-		go fn.(func())()
+		m.dispatch(fn.(func()))
 	}
 }
 
@@ -573,7 +616,7 @@ func (m *linuxMenuState) handleEventGroup(args []byte) ([]byte, string) {
 
 			if eventID == dbusMenuEventClicked {
 				if fn, ok := m.actions.Load(int32(idRaw)); ok {
-					go fn.(func())()
+					m.dispatch(fn.(func()))
 				}
 			}
 		}

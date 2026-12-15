@@ -17,8 +17,9 @@ import (
 //   - move carries the position only;
 //   - leave carries neither.
 //
-// The position passes through unchanged: the x11 package reports it in points,
-// and the translation does not scale it again (unlike EventTypeResize). Every input
+// The position passes through unchanged: the X11 layer already converted it
+// to logical DIP (x11.Platform.xdndWindowPosition), so the translation does
+// not scale it again (unlike EventTypeResize). Every input
 // below carries paths and a position, so a case that should drop one of them
 // fails if it leaks through.
 func TestTranslateX11Event_Drag(t *testing.T) {

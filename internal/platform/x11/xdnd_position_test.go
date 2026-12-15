@@ -15,13 +15,16 @@ func TestXdndPositionInPoints(t *testing.T) {
 		server, client := net.Pipe()
 		go func() { _, _ = io.Copy(io.Discard, server) }()
 		p := &Platform{conn: &Connection{conn: client, byteOrder: LSBFirst}, xdnd: &xdndAtoms{}, scaleFactor: scale}
-		w := &x11Window{}
-		e := p.handleXdndPosition(w, [5]uint32{2: 300<<16 | 120})
-		if e.Type != EventTypeDragMove || e.DragX != 300/scale || e.DragY != 120/scale {
-			t.Errorf("scale %v: %v at %v, %v, want %v, %v", scale, e.Type, e.DragX, e.DragY, 300/scale, 120/scale)
-		}
-		if w.xdndState.lastX != e.DragX || w.xdndState.lastY != e.DragY {
-			t.Errorf("scale %v: the drop would be at %v, %v", scale, w.xdndState.lastX, w.xdndState.lastY)
+		w := &x11Window{xdndState: xdndState{hasURIList: true}}
+		// The first position enters the window, the next one moves over it.
+		for _, want := range []EventType{EventTypeDragEnter, EventTypeDragMove} {
+			e := p.handleXdndPosition(w, [5]uint32{2: 300<<16 | 120})
+			if e.Type != want || e.DragX != 300/scale || e.DragY != 120/scale {
+				t.Errorf("scale %v: %v at %v, %v, want %v at %v, %v", scale, e.Type, e.DragX, e.DragY, want, 300/scale, 120/scale)
+			}
+			if w.xdndState.lastX != e.DragX || w.xdndState.lastY != e.DragY {
+				t.Errorf("scale %v: the drop would be at %v, %v", scale, w.xdndState.lastX, w.xdndState.lastY)
+			}
 		}
 		_ = client.Close()
 		_ = server.Close()

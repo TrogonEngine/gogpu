@@ -4,7 +4,6 @@ package platform
 
 import (
 	"fmt"
-	"log/slog"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -946,7 +945,7 @@ func enableDwmBlurBehind(hwnd windows.HWND) {
 	if hr != 0 {
 		// Non-fatal: DWM can be unavailable (e.g. Server Core, DWM disabled);
 		// the window simply stays opaque.
-		slog.Debug("gogpu: DwmEnableBlurBehindWindow failed, window stays opaque",
+		logger().Debug("gogpu: DwmEnableBlurBehindWindow failed, window stays opaque",
 			"hr", hr)
 	}
 }
@@ -1069,11 +1068,11 @@ func (p *windowsPlatform) createWindowWin32(config Config) (*win32Window, error)
 	//     HWND and need the DWM redirection surface to stay visible.
 	if config.Transparent {
 		if useDComp {
-			slog.Debug("gogpu: transparent window created with WS_EX_NOREDIRECTIONBITMAP (DirectComposition)",
+			logger().Debug("gogpu: transparent window created with WS_EX_NOREDIRECTIONBITMAP (DirectComposition)",
 				"hwnd", hwnd)
 		} else {
 			enableDwmBlurBehind(w.hwnd)
-			slog.Debug("gogpu: transparent window created (legacy blur-behind path)",
+			logger().Debug("gogpu: transparent window created (legacy blur-behind path)",
 				"hwnd", hwnd)
 		}
 	}
@@ -2267,15 +2266,26 @@ func (p *windowsPlatform) handleDropFiles(w *win32Window, wParam uintptr) {
 	procDragFinish.Call(hDrop)
 
 	if len(paths) > 0 {
-		scale := max(w.scaleFactor(), 1) // in points, as those of the pointer
+		// DragQueryPoint reports physical pixels; drag events are logical,
+		// like pointer events.
+		x, y := w.physicalToLogical(float64(pt.x), float64(pt.y))
 		p.queueEvent(Event{
 			WindowID:  w.id,
 			Type:      EventDragDrop,
 			DragPaths: paths,
-			DragX:     float64(pt.x) / scale,
-			DragY:     float64(pt.y) / scale,
+			DragX:     x,
+			DragY:     y,
 		})
 	}
+}
+
+// physicalToLogical converts client-area physical pixels to logical DIP, the
+// units of pointer and drag events.
+func (w *win32Window) physicalToLogical(x, y float64) (float64, float64) {
+	if scale := w.scaleFactor(); scale > 1.0 {
+		return x / scale, y / scale
+	}
+	return x, y
 }
 
 // extractMousePos extracts mouse position from lParam.
@@ -2885,11 +2895,7 @@ func (w *win32Window) createPointerEvent(
 	// Convert physical pixels -> logical (DIP) coordinates.
 	// With DPI awareness, WM_MOUSEMOVE reports physical pixels, but UI layout
 	// uses logical coordinates (App.Size() returns LogicalSize).
-	scale := w.scaleFactor()
-	if scale > 1.0 {
-		x /= scale
-		y /= scale
-	}
+	x, y = w.physicalToLogical(x, y)
 
 	// For button down/up, set pressure based on button state
 	var pressure float32
