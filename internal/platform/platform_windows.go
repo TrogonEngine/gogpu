@@ -4,7 +4,6 @@ package platform
 
 import (
 	"fmt"
-	"log/slog"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -940,7 +939,7 @@ func enableDwmBlurBehind(hwnd windows.HWND) {
 	if hr != 0 {
 		// Non-fatal: DWM can be unavailable (e.g. Server Core, DWM disabled);
 		// the window simply stays opaque.
-		slog.Debug("gogpu: DwmEnableBlurBehindWindow failed, window stays opaque",
+		logger().Debug("gogpu: DwmEnableBlurBehindWindow failed, window stays opaque",
 			"hr", hr)
 	}
 }
@@ -1063,11 +1062,11 @@ func (p *windowsPlatform) createWindowWin32(config Config) (*win32Window, error)
 	//     HWND and need the DWM redirection surface to stay visible.
 	if config.Transparent {
 		if useDComp {
-			slog.Debug("gogpu: transparent window created with WS_EX_NOREDIRECTIONBITMAP (DirectComposition)",
+			logger().Debug("gogpu: transparent window created with WS_EX_NOREDIRECTIONBITMAP (DirectComposition)",
 				"hwnd", hwnd)
 		} else {
 			enableDwmBlurBehind(w.hwnd)
-			slog.Debug("gogpu: transparent window created (legacy blur-behind path)",
+			logger().Debug("gogpu: transparent window created (legacy blur-behind path)",
 				"hwnd", hwnd)
 		}
 	}

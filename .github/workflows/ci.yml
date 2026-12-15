@@ -167,8 +167,13 @@ jobs:
   # oldstable sibling was served every time; one job means one queue entry.
   # Steps run in order, so the stable version is only tested after oldstable
   # passes — fail-fast per step.
+  #
+  # Paused since 2026-12-15: GitHub has too few macOS machines, and most jobs
+  # ended without getting one. To turn it on again, delete the `if` below and
+  # put test-macos back into the needs of the `required` job.
   test-macos:
     name: Test - macos-26 - Go oldstable and stable
+    if: false
     runs-on: macos-26
 
     steps:
@@ -467,7 +472,7 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [build, test, test-macos, test-minimum, golden-tests, lint, lint-targets, formatting, deps]
+    needs: [build, test, test-minimum, golden-tests, lint, lint-targets, formatting, deps]
     runs-on: ubuntu-latest
 
     steps:

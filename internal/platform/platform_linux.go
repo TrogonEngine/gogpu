@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
 	"os"
 	"strconv"
@@ -1020,7 +1019,7 @@ func (w *waylandPlatformWindow) StartDrag(paths []string, done func(DragResult))
 			done(DragCancelled)
 		}
 	}); err != nil {
-		slog.Warn("wayland: StartDrag failed", "err", err)
+		logger().Warn("wayland: StartDrag failed", "err", err)
 		if done != nil {
 			done(DragCancelled)
 		}

@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"os"
 	"strconv"
@@ -444,7 +443,7 @@ func (c *Connection) readerLoop() {
 	var demuxedEvents, demuxedReplies, demuxedErrors uint64
 
 	defer func() {
-		slog.Debug("x11: connection reader loop exited",
+		logger().Debug("x11: connection reader loop exited",
 			"events", demuxedEvents,
 			"replies", demuxedReplies,
 			"errors", demuxedErrors)
@@ -463,7 +462,7 @@ func (c *Connection) readerLoop() {
 			demuxedErrors++
 			seq := c.seqFromHeader(buf)
 			if !c.dispatchReply(seq, buf) {
-				slog.Warn("x11: asynchronous error", "err", c.parseError(buf))
+				logger().Warn("x11: asynchronous error", "err", c.parseError(buf))
 			}
 
 		case responseType == 1: // Reply (type 1)
@@ -494,7 +493,7 @@ func (c *Connection) readerLoop() {
 
 		total := demuxedEvents + demuxedReplies + demuxedErrors
 		if total%1000 == 0 {
-			slog.Debug("x11: connection demux stats", "events", demuxedEvents, "replies", demuxedReplies, "errors", demuxedErrors)
+			logger().Debug("x11: connection demux stats", "events", demuxedEvents, "replies", demuxedReplies, "errors", demuxedErrors)
 		}
 	}
 }

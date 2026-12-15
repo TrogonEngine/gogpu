@@ -152,6 +152,11 @@ func (b *keyBits) has(key Key) bool {
 type KeyboardState struct {
 	current  keyBits
 	previous keyBits
+	// pressed and released record the transitions since the last
+	// UpdateFrame, so a key pressed and released within one frame still
+	// reports JustPressed and JustReleased.
+	pressed  keyBits
+	released keyBits
 }
 
 func newKeyboardState() KeyboardState {
@@ -164,11 +169,15 @@ func (k *KeyboardState) SetKey(key Key, pressed bool) {
 	if key >= KeyCount {
 		return
 	}
-	w, bit := &k.current[key/64], uint64(1)<<(key%64)
+	i, bit := key/64, uint64(1)<<(key%64)
 	if pressed {
-		w.Or(bit)
+		if k.current[i].Or(bit)&bit == 0 {
+			k.pressed[i].Or(bit)
+		}
 	} else {
-		w.And(^bit)
+		if k.current[i].And(^bit)&bit != 0 {
+			k.released[i].Or(bit)
+		}
 	}
 }
 
@@ -181,22 +190,24 @@ func (k *KeyboardState) Pressed(key Key) bool {
 	return k.current.has(key)
 }
 
-// JustPressed returns true if key was just pressed this frame.
+// JustPressed returns true if key went down this frame, even if it was
+// released again before the frame read it.
 // Thread-safe.
 func (k *KeyboardState) JustPressed(key Key) bool {
 	if key >= KeyCount {
 		return false
 	}
-	return k.current.has(key) && !k.previous.has(key)
+	return k.pressed.has(key)
 }
 
-// JustReleased returns true if key was just released this frame.
+// JustReleased returns true if key went up this frame, even if it was
+// pressed again before the frame read it.
 // Thread-safe.
 func (k *KeyboardState) JustReleased(key Key) bool {
 	if key >= KeyCount {
 		return false
 	}
-	return !k.current.has(key) && k.previous.has(key)
+	return k.released.has(key)
 }
 
 // AnyPressed returns true if any key is pressed.
@@ -235,6 +246,8 @@ func (k *KeyboardState) Reset() {
 	for i := range k.current {
 		k.current[i].Store(0)
 		k.previous[i].Store(0)
+		k.pressed[i].Store(0)
+		k.released[i].Store(0)
 	}
 }
 
@@ -244,6 +257,8 @@ func (k *KeyboardState) Reset() {
 func (k *KeyboardState) UpdateFrame() {
 	for i := range k.current {
 		k.previous[i].Store(k.current[i].Load())
+		k.pressed[i].Store(0)
+		k.released[i].Store(0)
 	}
 }
 

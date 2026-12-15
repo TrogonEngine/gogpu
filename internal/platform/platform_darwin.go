@@ -4,7 +4,6 @@ package platform
 
 import (
 	"fmt"
-	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -47,7 +46,7 @@ type darwinWindow struct {
 	// Timestamp reference for event timing
 	startTime time.Time
 
-	// Last known scale factor for change detection in PrepareFrame.
+	// Last known backing scale factor, for change detection in checkResize.
 	lastScale float64
 
 	// Physical framebuffer dimensions (device pixels) for cross-DPI change detection.
@@ -204,7 +203,7 @@ func (p *darwinPlatform) CreateWindow(config Config) (PlatformWindow, error) {
 		darwin.SetViewDragHandler(contentView, func(de darwin.DragEvent) {
 			// Y-flip: macOS uses bottom-left origin, we use top-left.
 			// w.config.Height is in logical points, matching macOS coordinates.
-			flippedY := float64(w.config.Height) - de.Y
+			flippedY := macFlipY(float64(w.config.Height), de.Y)
 
 			switch de.Type {
 			case darwin.DragEventEnter:
@@ -381,45 +380,78 @@ func (p *darwinPlatform) WakeUp() {
 // Destroy closes all windows and releases resources.
 func (p *darwinPlatform) Destroy() {
 	p.mu.Lock()
+	wins := p.windows
+	p.windows = nil
+	p.primary = nil
+	p.mu.Unlock()
+
+	for _, w := range wins {
+		w.destroy()
+	}
+
+	p.mu.Lock()
 	defer p.mu.Unlock()
-
-	// Clean up native handlers for all windows before destroying them.
-	for _, w := range p.windows {
-		// Give the cursor back if it is locked.
-		w.lockMu.Lock()
-		w.lock.mode = 0
-		w.lockMu.Unlock()
-		w.syncCursorLock()
-
-		w.imeMu.Lock()
-		w.imeDestroyed = true
-		w.ime.setEnabled(false)
-		w.imeMu.Unlock()
-		if w.window != nil {
-			cv := w.window.ContentView()
-			if !cv.IsNil() {
-				darwin.ClearViewTextInputHandler(cv)
-				darwin.ClearViewDragHandler(cv)
-			}
-		}
-	}
-
-	w := p.primary
-	if w != nil {
-		if w.surface != nil {
-			w.surface.Destroy()
-			w.surface = nil
-		}
-
-		if w.window != nil {
-			w.window.Destroy()
-			w.window = nil
-		}
-	}
-
 	if p.app != nil {
 		p.app.Destroy()
 		p.app = nil
+	}
+}
+
+// destroyWindow unregisters w and releases its native resources. The next
+// remaining window becomes the primary when w was it. Destroying a window
+// twice does nothing. Main thread only.
+func (p *darwinPlatform) destroyWindow(w *darwinWindow) {
+	p.mu.Lock()
+	found := false
+	for i, x := range p.windows {
+		if x == w {
+			p.windows = append(p.windows[:i:i], p.windows[i+1:]...)
+			found = true
+			break
+		}
+	}
+	if p.primary == w {
+		p.primary = nil
+		if len(p.windows) > 0 {
+			p.primary = p.windows[0]
+		}
+	}
+	p.mu.Unlock()
+	if found {
+		w.destroy()
+	}
+}
+
+// destroy gives back the cursor, clears the native handlers of the content
+// view and releases the Metal surface and the NSWindow. Main thread only.
+func (w *darwinWindow) destroy() {
+	// Give the cursor back if it is locked.
+	w.lockMu.Lock()
+	w.lock.mode = 0
+	w.lockMu.Unlock()
+	w.syncCursorLock()
+
+	w.imeMu.Lock()
+	w.imeDestroyed = true
+	w.ime.setEnabled(false)
+	w.imeMu.Unlock()
+
+	w.eventMu.Lock()
+	defer w.eventMu.Unlock()
+	if w.window != nil {
+		cv := w.window.ContentView()
+		if !cv.IsNil() {
+			darwin.ClearViewTextInputHandler(cv)
+			darwin.ClearViewDragHandler(cv)
+		}
+	}
+	if w.surface != nil {
+		w.surface.Destroy()
+		w.surface = nil
+	}
+	if w.window != nil {
+		w.window.Destroy()
+		w.window = nil
 	}
 }
 
@@ -520,15 +552,17 @@ func (dw *darwinPlatformWindow) SetTitle(title string) {
 	}
 }
 
+// SetMinSize sets the minimum content size; 0 on an axis is no limit.
 func (dw *darwinPlatformWindow) SetMinSize(width, height int) {
 	if dw.window != nil {
-		dw.window.SetMinSize(float64(width), float64(height))
+		dw.window.SetMinSize(macContentSizeLimit(width, height, false))
 	}
 }
 
+// SetMaxSize sets the maximum content size; 0 on an axis is no limit.
 func (dw *darwinPlatformWindow) SetMaxSize(width, height int) {
 	if dw.window != nil {
-		dw.window.SetMaxSize(float64(width), float64(height))
+		dw.window.SetMaxSize(macContentSizeLimit(width, height, true))
 	}
 }
 
@@ -549,7 +583,7 @@ func (dw *darwinPlatformWindow) PrepareFrame() PrepareFrameResult {
 	scale := dw.window.BackingScaleFactor()
 	physW, physH := dw.window.FramebufferSize()
 
-	scaleChanged := dw.lastScale != 0 && dw.lastScale != scale
+	scaleChanged := macScaleChanged(dw.lastScale, scale)
 	dw.lastScale = scale
 
 	return PrepareFrameResult{
@@ -729,8 +763,13 @@ func (dw *darwinPlatformWindow) StartDrag(paths []string, done func(DragResult))
 	startDragDarwin(dw.window, paths, done)
 }
 
+// Destroy closes the window and releases its surface and NSWindow. The
+// platform keeps running; Destroy on the platform releases the windows that
+// are left.
 func (dw *darwinPlatformWindow) Destroy() {
-	// Destruction handled by platform.Destroy()
+	if dw.owner != nil {
+		dw.platform.destroyWindow(dw.owner)
+	}
 }
 
 // popQueuedEvent returns an event queued by earlier processing.
@@ -776,43 +815,8 @@ func (w *darwinWindow) pollEvents() Event {
 		case <-w.window.ScreenChangedCh():
 		default:
 		}
-
-		oldWidth, oldHeight := w.config.Width, w.config.Height
-		oldPhysW, oldPhysH := w.physW, w.physH
-
-		w.window.UpdateSize()
-		newWidth, newHeight := w.window.Size()
-		newPhysW, newPhysH := w.window.FramebufferSize()
-
-		if newWidth != oldWidth || newHeight != oldHeight || newPhysW != oldPhysW || newPhysH != oldPhysH {
-			w.config.Width = newWidth
-			w.config.Height = newHeight
-			w.physW = newPhysW
-			w.physH = newPhysH
-
-			// Detect scale change — emit ScaleChanged before Resize (ADR-059).
-			newScale := w.window.BackingScaleFactor()
-			if w.lastScale != 0 && w.lastScale != newScale {
-				w.events.Push(Event{
-					WindowID:    w.id,
-					Type:        EventScaleChanged,
-					ScaleFactor: newScale,
-					Width:       newWidth,
-					Height:      newHeight,
-				})
-			}
-			w.lastScale = newScale
-
-			w.events.Push(Event{
-				WindowID:       w.id,
-				Type:           EventResize,
-				Width:          newWidth,
-				Height:         newHeight,
-				PhysicalWidth:  newPhysW,
-				PhysicalHeight: newPhysH,
-			})
-		}
 	}
+	w.checkResize()
 
 	// Check for focus change — macOS uses key window status.
 	// NSWindow.isKeyWindow is true when the window has keyboard focus.
@@ -854,6 +858,11 @@ func (w *darwinWindow) pollEvents() Event {
 // Returns true to let the event be dispatched to the application.
 // Called with w.eventMu held.
 func (w *darwinWindow) handleEvent(event darwin.ID, eventType darwin.NSEventType) bool {
+	// A window destroyed after the routing snapshot was taken.
+	if w.window == nil {
+		return true
+	}
+
 	// Mouse motion in the locked and confined cursor modes.
 	if w.cursorModeMotion(event, eventType) {
 		return true
@@ -884,7 +893,7 @@ func (w *darwinWindow) handleEvent(event darwin.ID, eventType darwin.NSEventType
 	// No scaling needed — the coordinate system is consistently logical.
 
 	// Y coordinate flip: macOS uses bottom-left origin, we need top-left.
-	y := float64(w.config.Height) - info.LocationY
+	y := macFlipY(float64(w.config.Height), info.LocationY)
 
 	// Update modifiers
 	w.modifiers = extractModifiers(info.ModifierFlags)
@@ -970,27 +979,15 @@ func (w *darwinWindow) handleEvent(event darwin.ID, eventType darwin.NSEventType
 		ev := w.createPointerEvent(gpucontext.PointerMove, gpucontext.ButtonNone, info, y)
 		w.dispatchPointerEvent(ev)
 
-	// Mouse enter/exit events (for tracking areas)
-	case darwin.NSEventTypeMouseEntered:
-		w.mouseInWindow = true
-		w.pointerX = info.LocationX
-		w.pointerY = y
-		ev := w.createPointerEvent(gpucontext.PointerEnter, gpucontext.ButtonNone, info, y)
-		w.dispatchPointerEvent(ev)
-
-	case darwin.NSEventTypeMouseExited:
-		w.mouseInWindow = false
-		w.pointerX = info.LocationX
-		w.pointerY = y
-		ev := w.createPointerEvent(gpucontext.PointerLeave, gpucontext.ButtonNone, info, y)
-		w.dispatchPointerEvent(ev)
+	// Mouse enter/exit events from the content view's tracking area.
+	case darwin.NSEventTypeMouseEntered, darwin.NSEventTypeMouseExited:
+		w.handleTrackingCrossing(event, info, y, eventType == darwin.NSEventTypeMouseEntered)
 
 	// Scroll wheel
 	case darwin.NSEventTypeScrollWheel:
 		// Determine delta mode based on precision
 		deltaMode := gpucontext.ScrollDeltaLine
-		deltaX := info.ScrollDeltaX
-		deltaY := -info.ScrollDeltaY // Invert Y: natural scrolling convention
+		deltaX, deltaY := macScrollDelta(info.ScrollDeltaX, info.ScrollDeltaY)
 		if info.IsPrecise {
 			deltaMode = gpucontext.ScrollDeltaPixel
 			// Precise (trackpad) deltas are in logical points, matching our
@@ -1034,17 +1031,58 @@ func (w *darwinWindow) handleEvent(event darwin.ID, eventType darwin.NSEventType
 		w.dispatchKeyEvent(key, w.modifiers, false)
 
 	case darwin.NSEventTypeFlagsChanged:
-		// Modifier key state changed
-		// Detect which modifier key was pressed/released by comparing flags
-		keyCode := darwin.GetKeyCode(event)
-		key, pressed := detectModifierKeyChange(keyCode, info.ModifierFlags)
-		if key != gpucontext.KeyUnknown {
-			w.dispatchKeyEvent(key, w.modifiers, pressed)
-		}
+		w.handleFlagsChanged(event, info.ModifierFlags)
 	}
 
 	// Let all events be dispatched to the application
 	return true
+}
+
+// handleTrackingCrossing reports the pointer entering or leaving the content
+// view, from a mouse-entered or mouse-exited event of its tracking area
+// (darwin.AddPointerTrackingArea); those of other tracking areas are not
+// about the content edge. A mouse move may have reported the crossing
+// first, so each is sent only on a change. Called with w.eventMu held.
+func (w *darwinWindow) handleTrackingCrossing(event darwin.ID, info darwin.EventInfo, y float64, entered bool) {
+	if !w.ownsTrackingEvent(event) {
+		return
+	}
+	w.pointerX = info.LocationX
+	w.pointerY = y
+	if entered == w.mouseInWindow {
+		return
+	}
+	w.mouseInWindow = entered
+	evType := gpucontext.PointerLeave
+	if entered {
+		evType = gpucontext.PointerEnter
+	}
+	w.dispatchPointerEvent(w.createPointerEvent(evType, gpucontext.ButtonNone, info, y))
+}
+
+// handleFlagsChanged reports the modifier key of a flagsChanged: event,
+// which macOS sends instead of keyDown:/keyUp: for modifiers. Called with
+// w.eventMu held.
+func (w *darwinWindow) handleFlagsChanged(event darwin.ID, flags darwin.NSEventModifierFlags) {
+	key, pressed, toggle := macModifierKeyChange(darwin.GetKeyCode(event), uint64(flags))
+	switch {
+	case key == gpucontext.KeyUnknown:
+	case toggle:
+		w.dispatchKeyEvent(key, w.modifiers, true)
+		w.dispatchKeyEvent(key, w.modifiers, false)
+	default:
+		w.dispatchKeyEvent(key, w.modifiers, pressed)
+	}
+}
+
+// ownsTrackingEvent reports whether a mouse-entered or mouse-exited event
+// comes from the window's pointer tracking area.
+func (w *darwinWindow) ownsTrackingEvent(event darwin.ID) bool {
+	if w.window == nil {
+		return false
+	}
+	area := w.window.TrackingArea()
+	return area.IsNil() || darwin.GetEventTrackingArea(event) == area
 }
 
 func (w *darwinWindow) handleMacKeyDown(event darwin.ID) {
@@ -1214,10 +1252,13 @@ func (w *darwinWindow) queueEvent(event Event) {
 	w.events.Push(event)
 }
 
-// checkResize checks for logical or physical size changes and queues EventResize.
+// checkResize checks for backing scale and logical or physical size
+// changes, and queues EventScaleChanged before EventResize (ADR-059). Both
+// pollEvents and WaitEvents run it, so whichever sees a change first reports
+// it.
 // RETINA-002: Does NOT call w.surface.Resize(). Surface reconfiguration
 // is handled by the render thread via RequestResize to avoid race conditions.
-// Must be called with w.eventMu held.
+// Must be called with w.eventMu held, on the main thread.
 func (w *darwinWindow) checkResize() {
 	if w.window == nil {
 		return
@@ -1234,6 +1275,28 @@ func (w *darwinWindow) checkResize() {
 	w.window.UpdateSize()
 	newWidth, newHeight := w.window.Size()
 	newPhysW, newPhysH := w.window.FramebufferSize()
+	newScale := w.window.BackingScaleFactor()
+
+	if newScale != w.lastScale {
+		// The CAMetalLayer keeps the contentsScale it was created with;
+		// without this the compositor scales the drawable after a move
+		// between displays of different backing scale.
+		if w.surface != nil {
+			if layer := w.surface.Layer(); layer != nil {
+				layer.SetContentsScale(newScale)
+			}
+		}
+		if macScaleChanged(w.lastScale, newScale) {
+			w.queueEvent(Event{
+				WindowID:    w.id,
+				Type:        EventScaleChanged,
+				ScaleFactor: newScale,
+				Width:       newWidth,
+				Height:      newHeight,
+			})
+		}
+		w.lastScale = newScale
+	}
 
 	if newWidth != oldWidth || newHeight != oldHeight || newPhysW != oldPhysW || newPhysH != oldPhysH {
 		w.config.Width = newWidth
@@ -1532,6 +1595,22 @@ func macKeyCodeToKey(keyCode uint16) gpucontext.Key { //nolint:maintidx // key m
 		return gpucontext.KeyF11
 	case 0x6F:
 		return gpucontext.KeyF12
+	case 0x69:
+		return gpucontext.KeyF13
+	case 0x6B:
+		return gpucontext.KeyF14
+	case 0x71:
+		return gpucontext.KeyF15
+	case 0x6A:
+		return gpucontext.KeyF16
+	case 0x40:
+		return gpucontext.KeyF17
+	case 0x4F:
+		return gpucontext.KeyF18
+	case 0x50:
+		return gpucontext.KeyF19
+	case 0x5A:
+		return gpucontext.KeyF20
 
 	// Navigation
 	case 0x73:
@@ -1592,6 +1671,13 @@ func macKeyCodeToKey(keyCode uint16) gpucontext.Key { //nolint:maintidx // key m
 		return gpucontext.KeyNumpadEnter
 	case 0x4E:
 		return gpucontext.KeyNumpadSubtract
+	case 0x51:
+		return gpucontext.KeyNumpadEqual
+
+	// kVK_ISO_Section, the extra key of ISO keyboards: IntlBackslash in the
+	// W3C code table, as Chromium and SDL map it.
+	case 0x0A:
+		return gpucontext.KeyIntlBackslash
 
 	default:
 		return gpucontext.KeyUnknown
@@ -1856,7 +1942,7 @@ func (p *darwinPlatform) applyMenu(items []MenuItem) {
 				p.addPlatformItem(appMenu, item)
 			}
 		default:
-			slog.Warn("gogpu: macOS menu bar requires submenus — leaf item skipped",
+			logger().Warn("gogpu: macOS menu bar requires submenus — leaf item skipped",
 				"title", item.Title)
 		}
 	}
@@ -2124,49 +2210,6 @@ func (p *darwinPlatform) getWindowMenu() darwin.ID {
 		return 0
 	}
 	return nsApp.Send(darwin.RegisterSelector("windowsMenu"))
-}
-
-// detectModifierKeyChange detects which modifier key was pressed/released.
-// macOS sends NSEventTypeFlagsChanged for modifier keys instead of keyDown/keyUp.
-func detectModifierKeyChange(keyCode uint16, flags darwin.NSEventModifierFlags) (gpucontext.Key, bool) {
-	var key gpucontext.Key
-	var flagMask darwin.NSEventModifierFlags
-
-	switch keyCode {
-	case 0x38: // Left Shift
-		key = gpucontext.KeyLeftShift
-		flagMask = darwin.NSEventModifierFlagShift
-	case 0x3C: // Right Shift
-		key = gpucontext.KeyRightShift
-		flagMask = darwin.NSEventModifierFlagShift
-	case 0x3B: // Left Control
-		key = gpucontext.KeyLeftControl
-		flagMask = darwin.NSEventModifierFlagControl
-	case 0x3E: // Right Control
-		key = gpucontext.KeyRightControl
-		flagMask = darwin.NSEventModifierFlagControl
-	case 0x3A: // Left Option (Alt)
-		key = gpucontext.KeyLeftAlt
-		flagMask = darwin.NSEventModifierFlagOption
-	case 0x3D: // Right Option (Alt)
-		key = gpucontext.KeyRightAlt
-		flagMask = darwin.NSEventModifierFlagOption
-	case 0x37: // Left Command (Super)
-		key = gpucontext.KeyLeftSuper
-		flagMask = darwin.NSEventModifierFlagCommand
-	case 0x36: // Right Command (Super)
-		key = gpucontext.KeyRightSuper
-		flagMask = darwin.NSEventModifierFlagCommand
-	case 0x39: // Caps Lock
-		key = gpucontext.KeyCapsLock
-		flagMask = darwin.NSEventModifierFlagCapsLock
-	default:
-		return gpucontext.KeyUnknown, false
-	}
-
-	// Check if the key is pressed (flag is set) or released (flag is cleared)
-	pressed := (flags & flagMask) != 0
-	return key, pressed
 }
 
 func (p *darwinPlatform) ShowOpenFileDialog(opts FileDialogOptions) ([]string, error) {

@@ -83,9 +83,12 @@ func (v Vec2) Distance(other Vec2) float32 {
 	return v.Sub(other).Length()
 }
 
-// Angle returns the angle in radians between v and other.
+// Angle returns the unsigned angle in radians between v and other, in
+// [0, π]. It is 0 when either vector is zero.
 func (v Vec2) Angle(other Vec2) float32 {
-	return float32(math.Atan2(float64(other.Y-v.Y), float64(other.X-v.X)))
+	cross := float64(v.X)*float64(other.Y) - float64(v.Y)*float64(other.X)
+	dot := float64(v.X)*float64(other.X) + float64(v.Y)*float64(other.Y)
+	return float32(math.Atan2(math.Abs(cross), dot))
 }
 
 // Rotate returns v rotated by angle radians.

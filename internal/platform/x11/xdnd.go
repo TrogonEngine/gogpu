@@ -18,7 +18,6 @@ package x11
 
 import (
 	"encoding/binary"
-	"log/slog"
 	"net/url"
 	"strings"
 	"time"
@@ -288,12 +287,12 @@ func (p *Platform) handleXdndDrop(w *x11Window, data [5]uint32) PlatformEvent {
 		p.xdnd.Selection, // use XdndSelection as property
 		timestamp,
 	); err != nil {
-		slog.Warn("xdnd: ConvertSelection failed", "err", err)
+		logger().Warn("xdnd: ConvertSelection failed", "err", err)
 		return p.endXdndWithoutDrop(w)
 	}
 
 	if err := p.xdndIO().Flush(); err != nil {
-		slog.Warn("xdnd: flush after ConvertSelection failed", "err", err)
+		logger().Warn("xdnd: flush after ConvertSelection failed", "err", err)
 	}
 
 	// The actual data arrives via SelectionNotify — we handle it there.
@@ -337,7 +336,7 @@ func (p *Platform) waitForXdndSelectionNotify(w *x11Window) PlatformEvent {
 	deadline := time.Now().Add(xdndSelectionTimeout)
 	for {
 		if time.Now().After(deadline) {
-			slog.Warn("xdnd: SelectionNotify timeout")
+			logger().Warn("xdnd: SelectionNotify timeout")
 			return p.endXdndWithoutDrop(w)
 		}
 
@@ -345,7 +344,7 @@ func (p *Platform) waitForXdndSelectionNotify(w *x11Window) PlatformEvent {
 		if err != nil {
 			// The connection is gone; PollEvents reports it next. The
 			// XdndFinished below fails harmlessly, the drag still ends.
-			slog.Warn("xdnd: connection error while waiting for SelectionNotify", "err", err)
+			logger().Warn("xdnd: connection error while waiting for SelectionNotify", "err", err)
 			return p.endXdndWithoutDrop(w)
 		}
 		if event == nil {
@@ -417,7 +416,7 @@ func (p *Platform) processXdndSelectionNotify(w *x11Window, notify *SelectionNot
 		true, // delete after read
 	)
 	if err != nil {
-		slog.Warn("xdnd: GetProperty failed", "err", err)
+		logger().Warn("xdnd: GetProperty failed", "err", err)
 		return p.endXdndWithoutDrop(w)
 	}
 
@@ -462,10 +461,10 @@ func (p *Platform) sendXdndStatus(w *x11Window, accept bool) {
 		0,                // data[3]: width, height of skip rectangle (unused)
 		action,           // data[4]: accepted action
 	); err != nil {
-		slog.Warn("xdnd: SendClientMessage (Status) failed", "err", err)
+		logger().Warn("xdnd: SendClientMessage (Status) failed", "err", err)
 	}
 	if err := p.xdndIO().Flush(); err != nil {
-		slog.Warn("xdnd: flush after Status failed", "err", err)
+		logger().Warn("xdnd: flush after Status failed", "err", err)
 	}
 }
 
@@ -490,10 +489,10 @@ func (p *Platform) sendXdndFinished(w *x11Window, accepted bool) {
 		action,           // data[2]: accepted action
 		0, 0,
 	); err != nil {
-		slog.Warn("xdnd: SendClientMessage (Finished) failed", "err", err)
+		logger().Warn("xdnd: SendClientMessage (Finished) failed", "err", err)
 	}
 	if err := p.xdndIO().Flush(); err != nil {
-		slog.Warn("xdnd: flush after Finished failed", "err", err)
+		logger().Warn("xdnd: flush after Finished failed", "err", err)
 	}
 }
 

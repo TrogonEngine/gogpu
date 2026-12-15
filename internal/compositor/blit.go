@@ -3,7 +3,6 @@ package compositor
 import (
 	"fmt"
 	"image"
-	"log/slog"
 
 	"github.com/gogpu/gputypes"
 	wgpu "github.com/trogonengine/gpu"
@@ -161,7 +160,7 @@ func EncodeBlitPass(
 	RecordOverlayBlitDraws(rp, overlayRecorders, damageRects, w, h)
 
 	if endErr := rp.End(); endErr != nil {
-		slog.Warn("compositor blit pass End failed", "err", endErr)
+		logger().Warn("compositor blit pass End failed", "err", endErr)
 	}
 	return nil
 }

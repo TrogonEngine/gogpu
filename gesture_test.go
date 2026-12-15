@@ -541,3 +541,51 @@ func TestGestureRecognizer_ZoomIn_ZoomOut(t *testing.T) {
 		t.Errorf("ZoomDelta for zoom out: got %f, want < 1.0", ev.ZoomDelta)
 	}
 }
+
+// A small turn across the ±π axis is reported as a small rotation, not as
+// almost a full turn the other way.
+func TestGestureRecognizer_RotationDeltaWrapsAcrossPi(t *testing.T) {
+	g := NewGestureRecognizer()
+	move := func(typ gpucontext.PointerEventType, id int, x, y float64) {
+		g.HandlePointer(gpucontext.PointerEvent{Type: typ, PointerID: id, X: x, Y: y})
+	}
+	move(gpucontext.PointerDown, 1, -100, 1)
+	move(gpucontext.PointerDown, 2, 100, -1)
+	_ = g.EndFrame()
+
+	move(gpucontext.PointerMove, 1, -100, -1)
+	move(gpucontext.PointerMove, 2, 100, 1)
+	ev := g.EndFrame()
+
+	if math.Abs(ev.RotationDelta) > 0.1 || ev.RotationDelta == 0 {
+		t.Fatalf("RotationDelta = %v, want a small turn of about ±0.02 rad", ev.RotationDelta)
+	}
+}
+
+func TestWrapAngle(t *testing.T) {
+	for _, c := range []struct{ in, want float64 }{
+		{0, 0}, {math.Pi, math.Pi}, {-math.Pi, math.Pi}, {3 * math.Pi / 2, -math.Pi / 2},
+		{-3 * math.Pi / 2, math.Pi / 2}, {2*math.Pi + 0.1, 0.1},
+	} {
+		if got := wrapAngle(c.in); math.Abs(got-c.want) > 1e-9 {
+			t.Errorf("wrapAngle(%v) = %v, want %v", c.in, got, c.want)
+		}
+	}
+}
+
+// Several moves in one frame add up: the 2D zoom compares with the position
+// at the last EndFrame, not with the previous move.
+func TestGestureZoomDelta2DWithSeveralMovesPerFrame(t *testing.T) {
+	g := NewGestureRecognizer()
+	g.HandlePointer(gpucontext.PointerEvent{Type: gpucontext.PointerDown, PointerID: 1, X: 0, Y: 0})
+	g.HandlePointer(gpucontext.PointerEvent{Type: gpucontext.PointerDown, PointerID: 2, X: 100, Y: 100})
+	g.EndFrame()
+
+	for _, x := range []float64{150, 200} {
+		g.HandlePointer(gpucontext.PointerEvent{Type: gpucontext.PointerMove, PointerID: 2, X: x, Y: 100})
+	}
+	ev := g.EndFrame()
+	if math.Abs(ev.ZoomDelta2D.X-2) > 1e-9 || math.Abs(ev.ZoomDelta2D.Y-1) > 1e-9 {
+		t.Fatalf("ZoomDelta2D = %+v, want {2 1}", ev.ZoomDelta2D)
+	}
+}
