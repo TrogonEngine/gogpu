@@ -285,6 +285,10 @@ func (a *App) OnUpdate(fn func(float64)) *App {
 // OnResize sets the callback for window resize events.
 // If the primary window has been created (after Run starts), its resize
 // callback is also updated to stay in sync.
+//
+// A minimized window reports 0x0 on Windows and X11, and its size again when
+// restored: guard any division by width or height (aspect ratios,
+// projection matrices).
 func (a *App) OnResize(fn func(width, height int)) *App {
 	a.onResize = fn
 	if a.primaryWindow != nil {
@@ -314,8 +318,9 @@ func (a *App) OnAnyWindowClosed(fn func(WindowID)) *App {
 
 // OnDragDrop sets the callback for OS file drag-and-drop events.
 // When files are dragged from the OS file manager and dropped on the window,
-// this callback is invoked with the list of file paths and the drop position
-// in physical pixels. Supported on Windows (WM_DROPFILES), macOS
+// this callback is invoked with the list of file paths and the drop position,
+// window-local in logical (DIP) units on every platform, the units of pointer
+// events and App.Size(). Supported on Windows (WM_DROPFILES), macOS
 // (NSDraggingDestination), X11 (XDND v5), and Wayland (wl_data_device).
 func (a *App) OnDragDrop(fn func(paths []string, x, y float64)) *App {
 	a.onFileDrop = fn
@@ -325,9 +330,9 @@ func (a *App) OnDragDrop(fn func(paths []string, x, y float64)) *App {
 // OnDragEnter sets the callback for an OS file drag entering the window,
 // before anything is dropped. Together with OnDragMove and OnDragLeave it lets
 // an application show where a drop would land — a highlighted folder, a
-// forbidden zone — while the user is still dragging. x and y are in the same
-// units as OnDragDrop's. paths may be empty: Wayland only hands the paths
-// over on the drop itself.
+// forbidden zone — while the user is still dragging. x and y are window-local
+// logical (DIP) units, like OnDragDrop's and pointer events'. paths may be
+// empty: X11 and Wayland only hand the paths over on the drop itself.
 //
 // Supported where the platform reports the drag in progress: macOS
 // (draggingEntered:), X11 (XdndEnter/XdndPosition) and Wayland
@@ -340,8 +345,8 @@ func (a *App) OnDragEnter(fn func(paths []string, x, y float64)) *App {
 
 // OnDragMove sets the callback for an OS file drag moving over the window.
 // It fires after OnDragEnter, as often as the platform reports motion, with x
-// and y in the same units as OnDragDrop's. See OnDragEnter for platform
-// support.
+// and y window-local in logical (DIP) units, like OnDragDrop's. See
+// OnDragEnter for platform support.
 func (a *App) OnDragMove(fn func(x, y float64)) *App {
 	a.onDragMove = fn
 	return a
@@ -415,8 +420,9 @@ func (a *App) SetMaxSize(width, height int) {
 // RequestSize requests the primary window to resize its content area to the
 // given logical size in DIP (device-independent pixels). Non-positive dimensions
 // are ignored. The size is clamped to any configured min/max constraints.
-// The request is ignored when the window is in fullscreen mode. On Wayland,
-// this is advisory — the compositor may reject the request for tiled windows.
+// The request is ignored when the window is in fullscreen mode. On Wayland
+// it is also ignored while the window is maximized or tiled, where the
+// compositor owns the size; otherwise OnResize reports the new size.
 func (a *App) RequestSize(width, height int) {
 	if width <= 0 || height <= 0 {
 		return
@@ -746,7 +752,8 @@ func (a *App) runFrame() {
 			// onUpdate) while the compositor still holds the last frame.
 			// The frame callback only gates drawing and does not request a
 			// frame, so keep the request for the next iteration, which
-			// waits for the gate and then draws.
+			// waits for the gate and then draws. The same when the gate timed
+			// out (hidden Wayland window).
 			a.invalidator.Invalidate()
 		}
 	}
@@ -792,13 +799,27 @@ func (a *App) noWindowHasArea() bool {
 	return true
 }
 
+// frameGateTimeout bounds waitForFrameGate. A Wayland window that is
+// minimized or on another workspace gets no frame callbacks at all, so
+// without a bound onUpdate would stop until the window is shown again.
+var frameGateTimeout = 100 * time.Millisecond
+
 // waitForFrameGate blocks while a frame is due but the compositor still holds
 // the previous one (Wayland frame callback pending), so OnDraw would be
 // skipped. Without it the loop spun: it burned a core and ran onUpdate
 // thousands of times per drawn frame. Events that arrive meanwhile are
-// processed; Quit, window close and device loss end the wait.
+// processed; Quit, window close and device loss end the wait. After
+// frameGateTimeout the wait ends with the gate still closed: the loop then
+// ticks onUpdate without drawing, about ten times a second while hidden.
 func (a *App) waitForFrameGate() {
-	for !a.frameCallbackReady() && a.running.Load() && a.deviceLostErr == nil {
+	if a.frameCallbackReady() {
+		return
+	}
+	deadline := time.Now().Add(frameGateTimeout)
+	timer := time.AfterFunc(frameGateTimeout, a.manager.WakeUp)
+	defer timer.Stop()
+	for !a.frameCallbackReady() && a.running.Load() && a.deviceLostErr == nil &&
+		time.Now().Before(deadline) {
 		a.manager.WaitEvents()
 		a.processEventsMultiThread()
 	}

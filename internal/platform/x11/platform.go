@@ -90,8 +90,8 @@ type PlatformEvent struct {
 
 	// File drag-and-drop (EventTypeDragEnter, EventTypeDragDrop, EventTypeDragMove, EventTypeDragLeave)
 	DragPaths []string // file paths (set on DragEnter and DragDrop)
-	DragX     float64  // drop/hover position in physical pixels
-	DragY     float64  // drop/hover position in physical pixels
+	DragX     float64  // drop/hover position, window-local, in logical DIP
+	DragY     float64  // drop/hover position, window-local, in logical DIP
 }
 
 // xlibHandle holds the Xlib Display* pointer required for Vulkan surface creation.
@@ -249,6 +249,9 @@ type Platform struct {
 
 	// XDND (X Drag-and-Drop) protocol atoms. Nil if init failed (non-fatal).
 	xdnd *xdndAtoms
+
+	// xdndTestConn replaces conn for the XDND target in tests (nil in production).
+	xdndTestConn xdndConn
 
 	// Window registry keyed by X11 ResourceID for event routing.
 	windowMu sync.RWMutex

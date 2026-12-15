@@ -769,33 +769,58 @@ func (w *waylandPlatformWindow) SetMaxSize(width, height int) {
 
 // RequestSize resizes the window's content area. A floating window sets its
 // own size on Wayland; the compositor owns the size of a maximized,
-// fullscreen or tiled window, and can still override it later with an
-// xdg_toplevel.configure.
+// fullscreen or tiled window, which ignores the request, and can still
+// override it later with an xdg_toplevel.configure.
 func (w *waylandPlatformWindow) RequestSize(width, height int) {
-	wp := w.platform.primary
-	wp.eventMu.Lock()
-	isMax := wp.maximized
-	isFS := wp.fullscreen
-	if !isMax && !isFS {
-		wp.width = width
-		wp.height = height
-	}
-	wp.eventMu.Unlock()
-
-	// Compositor owns the size in maximized/fullscreen — skip.
-	if isMax || isFS {
-		return
-	}
-
+	libwl := w.libwayland()
+	tiled := libwl != nil && libwl.IsTiled()
 	// A floating window chooses its own size on Wayland: the next frame is
-	// drawn at the new size (wp.width/height above), and the window geometry
-	// changes with it, so the compositor learns the size. Setting only the
-	// buffer size left the geometry at the old size, and the compositor's
-	// next configure (on focus change or minimize) put the old size back
-	// (#608).
-	if libwl := w.libwayland(); libwl != nil {
-		libwl.RequestContentSize(width, height)
+	// drawn at the new size, and the window geometry changes with it, so the
+	// compositor learns the size. Setting only the buffer size left the
+	// geometry at the old size, and the compositor's next configure (on
+	// focus change or minimize) put the old size back (#608).
+	resized := w.platform.primary.requestSize(width, height, tiled, func() {
+		if libwl != nil {
+			libwl.RequestContentSize(width, height)
+		}
+	})
+	if resized {
+		w.platform.WakeUp() // the App's loop picks up the resize and redraws
 	}
+}
+
+// requestSize makes width x height (logical) the window's size unless the
+// compositor owns it (maximized, fullscreen or tiled), calls apply to tell
+// the compositor, and queues the EventResize a configure would, so the App
+// resizes the surface, calls OnResize and redraws. It reports whether it
+// queued one.
+func (w *waylandWindow) requestSize(width, height int, tiled bool, apply func()) bool {
+	if width <= 0 || height <= 0 {
+		return false
+	}
+	w.eventMu.Lock()
+	if w.maximized || w.fullscreen || tiled {
+		w.eventMu.Unlock()
+		return false
+	}
+	changed := width != w.width || height != w.height
+	w.width = width
+	w.height = height
+	w.eventMu.Unlock()
+
+	apply()
+	if !changed {
+		return false
+	}
+	// Same fields as the configure handler's resize (setupInputCallbacks).
+	w.queueEvent(Event{
+		Type:           EventResize,
+		Width:          width,
+		Height:         height,
+		PhysicalWidth:  width,
+		PhysicalHeight: height,
+	})
+	return true
 }
 
 func (w *waylandPlatformWindow) PrepareFrame() PrepareFrameResult {

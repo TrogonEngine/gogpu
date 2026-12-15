@@ -64,6 +64,10 @@ func (w *Window) SetOnDraw(fn func(*Context)) {
 }
 
 // SetOnResize sets the per-window resize callback.
+//
+// A minimized window reports 0x0 on Windows and X11, and its size again when
+// restored: guard any division by width or height (aspect ratios,
+// projection matrices).
 func (w *Window) SetOnResize(fn func(int, int)) {
 	w.onResize = fn
 }
