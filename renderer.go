@@ -880,7 +880,7 @@ func (ws *RenderTarget) noteAcquireTimeout() {
 	if now.Sub(ws.acquireTimeoutLogged) < acquireTimeoutLogInterval {
 		return
 	}
-	slog.Warn("gogpu: no surface image came free in time, skipping the frame",
+	slogger().Warn("gogpu: no surface image came free in time, skipping the frame",
 		"skipped", ws.acquireTimeouts, "width", ws.width, "height", ws.height)
 	ws.acquireTimeouts = 0
 	ws.acquireTimeoutLogged = now
@@ -893,7 +893,7 @@ func (ws *RenderTarget) noteAcquireTimeout() {
 // one, so the window would stay frozen. A new swapchain has images to commit.
 // The current frame is still skipped.
 func (ws *RenderTarget) restartTimedOutSurface(device *wgpu.Device, adapter *wgpu.Adapter) {
-	slog.Debug("gogpu: surface keeps timing out, reconfiguring", "timeouts", ws.acquireTimeoutRun)
+	slogger().Debug("gogpu: surface keeps timing out, reconfiguring", "timeouts", ws.acquireTimeoutRun)
 	ws.acquireTimeoutRun = 0
 	if ws.width > 0 && ws.height > 0 {
 		if err := configureRenderTargetFn(ws, device, adapter); err != nil {

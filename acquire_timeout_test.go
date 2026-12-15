@@ -60,13 +60,13 @@ func newOnDemandApp() *App {
 }
 
 // warnRecords returns what is logged at warning level and above through
-// slog.Default for the rest of the test.
+// the package logger for the rest of the test.
 func warnRecords(t *testing.T) *bytes.Buffer {
 	t.Helper()
 	var records bytes.Buffer
-	old := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&records, &slog.HandlerOptions{Level: slog.LevelWarn})))
-	t.Cleanup(func() { slog.SetDefault(old) })
+	old := Logger()
+	SetLogger(slog.New(slog.NewTextHandler(&records, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { SetLogger(old) })
 	return &records
 }
 
