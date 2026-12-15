@@ -41,6 +41,14 @@ type Window struct {
 	delegate    ID
 	onClose     func() bool
 
+	// trackingArea is the content view's pointer tracking area
+	// (AddPointerTrackingArea), owned by the view.
+	trackingArea ID
+
+	// fullscreenOnShow is Config.Fullscreen until the first Show enters
+	// fullscreen: toggleFullScreen: needs a visible window.
+	fullscreenOnShow bool
+
 	// screenChangedCh receives a signal when the window moves to a display
 	// with a different backing scale factor (windowDidChangeScreen: delegate).
 	// Capacity 1: rapid transitions are coalesced; consumer need not be realtime.
@@ -79,9 +87,10 @@ func NewWindow(config WindowConfig) (*Window, error) {
 	initClasses()
 
 	w := &Window{
-		width:           config.Width,
-		height:          config.Height,
-		screenChangedCh: make(chan struct{}, 1),
+		width:            config.Width,
+		height:           config.Height,
+		screenChangedCh:  make(chan struct{}, 1),
+		fullscreenOnShow: config.Fullscreen,
 	}
 
 	// Calculate style mask
@@ -160,6 +169,10 @@ func NewWindow(config WindowConfig) (*Window, error) {
 		w.contentView = goGPUView
 	}
 
+	// Without a tracking area AppKit sends no mouse-exited event, and the
+	// pointer leaving the window goes unreported.
+	w.trackingArea = AddPointerTrackingArea(w.contentView)
+
 	// Set tabbing mode (macOS 10.12+).
 	// Values match NSWindowTabbingMode directly (0=Auto, 1=Preferred, 2=Disallowed).
 	nsWindow.SendUint(selectors.setTabbingMode, uint64(config.TabbingMode))
@@ -197,18 +210,35 @@ func NewWindow(config WindowConfig) (*Window, error) {
 	return w, nil
 }
 
-// Show makes the window visible and brings it to front.
+// Show makes the window visible and brings it to front. The first Show of
+// a window created with WindowConfig.Fullscreen enters native fullscreen.
 func (w *Window) Show() {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-
 	if w.nsWindow.IsNil() {
+		w.mu.Unlock()
 		return
 	}
 
 	// Make key and order front (nil sender)
 	w.nsWindow.SendPtr(selectors.makeKeyAndOrderFront, 0)
 	w.visible = true
+	fullscreen := w.fullscreenOnShow
+	w.fullscreenOnShow = false
+	w.mu.Unlock()
+
+	// ToggleFullScreen must run without mu; see there.
+	if fullscreen && !w.IsFullScreen() {
+		w.ToggleFullScreen()
+	}
+}
+
+// TrackingArea returns the content view's pointer tracking area, the one
+// whose mouse-entered and mouse-exited events report the pointer crossing
+// the content edge; 0 when none could be added.
+func (w *Window) TrackingArea() ID {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.trackingArea
 }
 
 // Hide hides the window.
@@ -302,8 +332,10 @@ func (w *Window) SetSize(width, height int) {
 
 // SetPosition moves the window origin to the given logical screen position.
 // gogpu uses a top-left origin; AppKit uses bottom-left, so Y is flipped
-// against the main screen height using the window's current outer frame
-// height (winit pattern).
+// against the height of the primary display, the first of [NSScreen screens]
+// whose frame origin is (0, 0) (as CocoaToGlobal does), using the window's
+// current outer frame height (winit pattern). [NSScreen mainScreen] is the
+// screen of the key window, not the origin of the global coordinates.
 func (w *Window) SetPosition(x, y int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -321,15 +353,23 @@ func (w *Window) SetPosition(x, y int) {
 	// NSWindow.frame is always available once the window exists).
 
 	screenH := frameH
-	screen := classes.NSScreen.Send(selectors.mainScreen)
-	if !screen.IsNil() {
-		if f := screen.GetRect(selectors.frame); f.Size.Height > 0 {
-			screenH = int(f.Size.Height)
+	if screens := classes.NSScreen.Send(selectors.screens); !screens.IsNil() {
+		if primary := screens.Send(RegisterSelector("firstObject")); !primary.IsNil() {
+			if f := primary.GetRect(selectors.frame); f.Size.Height > 0 {
+				screenH = int(f.Size.Height)
+			}
 		}
 	}
 
-	originY := screenH - y - frameH
+	originY := cocoaFrameOriginY(screenH, y, frameH)
 	w.nsWindow.SendPoint(selectors.setFrameOrigin, MakePoint(CGFloat(x), CGFloat(originY)))
+}
+
+// cocoaFrameOriginY returns the Cocoa (bottom-left origin) y of a window
+// frame of height frameH whose top edge is at top-left y, on a primary
+// display of height screenH.
+func cocoaFrameOriginY(screenH, y, frameH int) int {
+	return screenH - y - frameH
 }
 
 // ShouldClose returns true if the window should close.
@@ -933,8 +973,9 @@ func (w *Window) IsFullScreen() bool {
 	return mask&uintptr(NSWindowStyleMaskFullScreen) != 0
 }
 
-// SetMinSize sets the minimum window frame size in logical points.
-// Use 0 for both to remove the minimum constraint (system default).
+// SetMinSize sets the minimum content size in logical points
+// (setContentMinSize:, which excludes the title bar). The platform layer
+// maps "no limit" to 0.
 func (w *Window) SetMinSize(width, height float64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -943,11 +984,12 @@ func (w *Window) SetMinSize(width, height float64) {
 		return
 	}
 
-	w.nsWindow.SendSize(selectors.setMinSize, MakeSize(CGFloat(width), CGFloat(height)))
+	w.nsWindow.SendSize(selectors.setContentMinSize, MakeSize(CGFloat(width), CGFloat(height)))
 }
 
-// SetMaxSize sets the maximum window frame size in logical points.
-// Use 0 for both to remove the maximum constraint (use a very large value).
+// SetMaxSize sets the maximum content size in logical points
+// (setContentMaxSize:, which excludes the title bar). The platform layer
+// maps "no limit" to FLT_MAX, AppKit's default.
 func (w *Window) SetMaxSize(width, height float64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -956,15 +998,7 @@ func (w *Window) SetMaxSize(width, height float64) {
 		return
 	}
 
-	var size NSSize
-	if width == 0 && height == 0 {
-		// CGFloat max ≈ 3.4e38 — effectively unconstrained
-		const cgFloatMax = CGFloat(3.40282346638528859811704183484516925440e+38)
-		size = MakeSize(cgFloatMax, cgFloatMax)
-	} else {
-		size = MakeSize(CGFloat(width), CGFloat(height))
-	}
-	w.nsWindow.SendSize(selectors.setMaxSize, size)
+	w.nsWindow.SendSize(selectors.setContentMaxSize, MakeSize(CGFloat(width), CGFloat(height)))
 }
 
 func (w *Window) SetOnClose(fn func() bool) {
