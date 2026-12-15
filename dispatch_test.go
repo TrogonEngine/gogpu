@@ -465,10 +465,7 @@ func TestDispatchScrollEvent_UpdatesInputState(t *testing.T) {
 		},
 	})
 
-	// Mouse.Scroll() reads frame-latched values; UpdateFrame must be called
-	// to transfer accumulated scroll into the frame snapshot (game-loop pattern).
-	app.inputState.Mouse().UpdateFrame()
-
+	// Polled scroll is visible in the frame it arrives in, before UpdateFrame.
 	sx, sy := app.inputState.Mouse().Scroll()
 	if sx != 5.5 || sy != -12.0 {
 		t.Errorf("scroll delta = (%f, %f), want (5.5, -12.0)", sx, sy)
@@ -749,9 +746,7 @@ func TestClassifyEvent_ScrollIntegration(t *testing.T) {
 		t.Error("per-window scroll callback not called via classifyEvent")
 	}
 
-	// Mouse.Scroll() reads frame-latched values; UpdateFrame must be called first.
-	app.inputState.Mouse().UpdateFrame()
-
+	// Polled scroll is visible in the frame it arrives in, before UpdateFrame.
 	sx, sy := app.inputState.Mouse().Scroll()
 	if sx != 1.0 || sy != -2.0 {
 		t.Errorf("InputState scroll = (%f, %f), want (1.0, -2.0)", sx, sy)

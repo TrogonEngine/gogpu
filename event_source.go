@@ -349,13 +349,11 @@ func (e *eventSourceAdapter) dispatchPointerEvent(ev gpucontext.PointerEvent) {
 				e.onMouseMove(ev.X, ev.Y)
 			}
 		case gpucontext.PointerDown:
-			if e.onMousePress != nil {
-				button := buttonToMouseButton(ev.Button)
+			if button, ok := buttonToMouseButton(ev.Button); ok && e.onMousePress != nil {
 				e.onMousePress(button, ev.X, ev.Y)
 			}
 		case gpucontext.PointerUp:
-			if e.onMouseRelease != nil {
-				button := buttonToMouseButton(ev.Button)
+			if button, ok := buttonToMouseButton(ev.Button); ok && e.onMouseRelease != nil {
 				e.onMouseRelease(button, ev.X, ev.Y)
 			}
 		}
@@ -390,10 +388,9 @@ func (e *eventSourceAdapter) dispatchEndFrame() {
 	}
 }
 
-// resetGestureRecognizer resets the gesture recognizer state.
-// Call this when gestures should be canceled (e.g., on window blur).
-//
-//nolint:unused // Will be called by platform handlers in EVENT-006
+// resetGestureRecognizer resets the gesture recognizer state. Called when
+// touch-ups may never arrive (focus loss, a window closing), so a stale
+// pointer cannot turn the next single touch into a two-finger gesture.
 func (e *eventSourceAdapter) resetGestureRecognizer() {
 	if e.gestureRecognizer != nil {
 		e.gestureRecognizer.Reset()
@@ -402,19 +399,20 @@ func (e *eventSourceAdapter) resetGestureRecognizer() {
 
 // buttonToMouseButton converts gpucontext.Button to gpucontext.MouseButton.
 // This is used for backward compatibility with legacy mouse handlers.
-func buttonToMouseButton(b gpucontext.Button) gpucontext.MouseButton {
+// It reports false for buttons the legacy callbacks have no value for.
+func buttonToMouseButton(b gpucontext.Button) (gpucontext.MouseButton, bool) {
 	switch b {
 	case gpucontext.ButtonLeft:
-		return gpucontext.MouseButtonLeft
+		return gpucontext.MouseButtonLeft, true
 	case gpucontext.ButtonRight:
-		return gpucontext.MouseButtonRight
+		return gpucontext.MouseButtonRight, true
 	case gpucontext.ButtonMiddle:
-		return gpucontext.MouseButtonMiddle
+		return gpucontext.MouseButtonMiddle, true
 	case gpucontext.ButtonX1:
-		return gpucontext.MouseButton4
+		return gpucontext.MouseButton4, true
 	case gpucontext.ButtonX2:
-		return gpucontext.MouseButton5
+		return gpucontext.MouseButton5, true
 	default:
-		return gpucontext.MouseButtonLeft
+		return 0, false
 	}
 }

@@ -126,18 +126,17 @@ func TestKeyboard_PressAndReleaseSameFrame(t *testing.T) {
 	s := New()
 	kb := s.Keyboard()
 
-	// Both press and release arrive before UpdateFrame.
-	// The final state is current=false. With previous=false (initial),
-	// both JustPressed and JustReleased are false. The transient press
-	// is lost. This is the expected behavior of a last-write-wins model.
+	// Both press and release arrive before UpdateFrame. The final state
+	// is released, but the frame still sees both edges: a fast tap must
+	// not be lost.
 	kb.SetKey(KeyD, true)
 	kb.SetKey(KeyD, false)
 
-	if kb.JustPressed(KeyD) {
-		t.Fatal("JustPressed must be false: key ended up released, previous was also released")
+	if !kb.JustPressed(KeyD) {
+		t.Fatal("JustPressed must be true: the key went down this frame")
 	}
-	if kb.JustReleased(KeyD) {
-		t.Fatal("JustReleased must be false: previous was false too")
+	if !kb.JustReleased(KeyD) {
+		t.Fatal("JustReleased must be true: the key went up this frame")
 	}
 	if kb.Pressed(KeyD) {
 		t.Fatal("Pressed must be false: final state is released")
@@ -152,16 +151,16 @@ func TestKeyboard_ReleaseThenPressSameFrame(t *testing.T) {
 	kb.SetKey(KeyE, true)
 	s.Update()
 
-	// Release then re-press within one frame. Final state = pressed.
-	// previous=true, current=true -> JustPressed=false (was already down).
+	// Release then re-press within one frame. Final state = pressed, and
+	// both transitions are reported.
 	kb.SetKey(KeyE, false)
 	kb.SetKey(KeyE, true)
 
-	if kb.JustPressed(KeyE) {
-		t.Fatal("JustPressed must be false: previous was true, current is true (re-press lost)")
+	if !kb.JustPressed(KeyE) {
+		t.Fatal("JustPressed must be true: the key was pressed again this frame")
 	}
-	if kb.JustReleased(KeyE) {
-		t.Fatal("JustReleased must be false: key is currently pressed")
+	if !kb.JustReleased(KeyE) {
+		t.Fatal("JustReleased must be true: the key was released this frame")
 	}
 	if !kb.Pressed(KeyE) {
 		t.Fatal("Pressed must be true: final state is pressed")
@@ -392,12 +391,12 @@ func TestMouse_PressAndReleaseSameFrame(t *testing.T) {
 	m.SetButton(MouseButtonLeft, true)
 	m.SetButton(MouseButtonLeft, false)
 
-	// Last-write-wins: current=false, previous=false -> both edges false.
-	if m.JustPressed(MouseButtonLeft) {
-		t.Fatal("JustPressed must be false: transient press lost in same frame")
+	// A fast click within one frame reports both edges.
+	if !m.JustPressed(MouseButtonLeft) {
+		t.Fatal("JustPressed must be true: the button went down this frame")
 	}
-	if m.JustReleased(MouseButtonLeft) {
-		t.Fatal("JustReleased must be false: previous was also false")
+	if !m.JustReleased(MouseButtonLeft) {
+		t.Fatal("JustReleased must be true: the button went up this frame")
 	}
 }
 
@@ -559,25 +558,15 @@ func TestMouse_Scroll_Accumulation(t *testing.T) {
 	m.SetScroll(0, 2)
 	m.SetScroll(1, 0)
 
-	// Scroll() returns frameScrollX/Y, which is set by UpdateFrame.
-	// Before the first UpdateFrame, frameScroll is 0 — accumulated
-	// values are in scrollX/Y, not yet visible via Scroll().
+	// The frame that received the events sees their sum, like Delta.
 	sx, sy := m.Scroll()
-	if sx != 0 || sy != 0 {
-		t.Fatalf("Scroll() before UpdateFrame = (%v, %v), want (0, 0) — not yet snapshotted", sx, sy)
-	}
-
-	s.Update()
-
-	// After UpdateFrame: frameScroll = accumulated scroll, scroll reset to 0.
-	sx, sy = m.Scroll()
 	if sx != 1 || sy != 5 {
-		t.Fatalf("Scroll() after UpdateFrame = (%v, %v), want (1, 5)", sx, sy)
+		t.Fatalf("Scroll() in the frame of the events = (%v, %v), want (1, 5)", sx, sy)
 	}
 
 	s.Update()
 
-	// No new scroll events -> frameScroll = 0.
+	// The next frame, with no new events, sees none.
 	sx, sy = m.Scroll()
 	if sx != 0 || sy != 0 {
 		t.Fatalf("Scroll() with no new events = (%v, %v), want (0, 0)", sx, sy)
@@ -589,7 +578,6 @@ func TestMouse_Scroll_NegativeValues(t *testing.T) {
 	m := s.Mouse()
 
 	m.SetScroll(-1, -3)
-	s.Update()
 
 	sx, sy := m.Scroll()
 	if sx != -1 || sy != -3 {
@@ -603,7 +591,6 @@ func TestMouse_Scroll_MixedDirections(t *testing.T) {
 
 	m.SetScroll(2, -1)
 	m.SetScroll(-3, 4)
-	s.Update()
 
 	// Net: x = 2 + (-3) = -1, y = -1 + 4 = 3.
 	sx, sy := m.Scroll()
@@ -1001,24 +988,23 @@ func TestMouse_Scroll_MultiFrame(t *testing.T) {
 	// Frame 1: accumulate scroll.
 	m.SetScroll(0, 3)
 	m.SetScroll(0, 2)
-	s.Update()
 
 	sx, sy := m.Scroll()
 	if sx != 0 || sy != 5 {
 		t.Fatalf("frame 1 Scroll = (%v, %v), want (0, 5)", sx, sy)
 	}
+	s.Update()
 
 	// Frame 2: new scroll events.
 	m.SetScroll(1, -1)
-	s.Update()
 
 	sx, sy = m.Scroll()
 	if sx != 1 || sy != -1 {
 		t.Fatalf("frame 2 Scroll = (%v, %v), want (1, -1)", sx, sy)
 	}
+	s.Update()
 
 	// Frame 3: no scroll.
-	s.Update()
 
 	sx, sy = m.Scroll()
 	if sx != 0 || sy != 0 {
@@ -1240,5 +1226,33 @@ func TestNew_FreshState(t *testing.T) {
 	dx, dy := s.Mouse().Delta()
 	if dx != 0 || dy != 0 {
 		t.Fatalf("New() mouse delta = (%v, %v), want (0, 0)", dx, dy)
+	}
+}
+
+// A press and release that both land before the frame reads input (a fast
+// click or tap) still report JustPressed and JustReleased.
+func TestPressAndReleaseWithinOneFrame(t *testing.T) {
+	in := New()
+	in.Keyboard().SetKey(KeySpace, true)
+	in.Keyboard().SetKey(KeySpace, false)
+	in.Mouse().SetButton(MouseButtonLeft, true)
+	in.Mouse().SetButton(MouseButtonLeft, false)
+
+	if !in.Keyboard().JustPressed(KeySpace) || !in.Keyboard().JustReleased(KeySpace) {
+		t.Error("fast key tap lost")
+	}
+	if !in.Mouse().JustPressed(MouseButtonLeft) || !in.Mouse().JustReleased(MouseButtonLeft) {
+		t.Error("fast click lost")
+	}
+	in.Update()
+	if in.Keyboard().JustPressed(KeySpace) || in.Mouse().JustPressed(MouseButtonLeft) {
+		t.Error("edges survived the frame update")
+	}
+	// Auto-repeat presses of a held key are not new presses.
+	in.Keyboard().SetKey(KeyA, true)
+	in.Update()
+	in.Keyboard().SetKey(KeyA, true)
+	if in.Keyboard().JustPressed(KeyA) {
+		t.Error("key repeat reported as JustPressed")
 	}
 }

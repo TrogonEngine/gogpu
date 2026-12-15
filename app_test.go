@@ -390,7 +390,8 @@ func TestGpucontextButtonToInputButton(t *testing.T) {
 		{"Middle", gpucontext.ButtonMiddle, input.MouseButtonMiddle},
 		{"X1", gpucontext.ButtonX1, input.MouseButton4},
 		{"X2", gpucontext.ButtonX2, input.MouseButton5},
-		{"Unknown", gpucontext.Button(99), input.MouseButtonLeft},
+		{"None", gpucontext.ButtonNone, input.MouseButtonCount},
+		{"Unknown", gpucontext.Button(99), input.MouseButtonCount},
 	}
 
 	for _, tt := range tests {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/gogpu/gpucontext"
 	wgpu "github.com/trogonengine/gpu"
+	"github.com/trogonengine/platform/gpu/types"
 	"github.com/trogonengine/platform/internal/platform"
 )
 
@@ -352,20 +353,8 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 	}
 
 	// Create platform window via PlatformManager.
-	platWindow, err := a.manager.CreateWindow(platform.Config{
-		Title:       config.Title,
-		AppID:       a.config.AppID, // one application, one ID for all its windows
-		Width:       config.Width,
-		Height:      config.Height,
-		Resizable:   config.Resizable,
-		Fullscreen:  config.Fullscreen,
-		Frameless:   config.Frameless,
-		Transparent: config.Transparent,
-		UseDirectComposition: config.Transparent &&
-			a.config.GraphicsAPI == GraphicsAPIDX12,
-		TabbingMode:       int(config.TabbingMode),
-		TabbingIdentifier: config.TabbingIdentifier,
-	})
+	config.AppID = a.config.AppID // one application, one ID for all its windows
+	platWindow, err := a.manager.CreateWindow(platformWindowConfig(config, a.config.GraphicsAPI))
 	if err != nil {
 		return nil, fmt.Errorf("gogpu: create window: %w", err)
 	}
@@ -410,7 +399,9 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 
 	// Show the window now that the GPU surface is ready — mirrors the primary
 	// window path in app.go where Show() is called after GPU init.
-	platWindow.Show()
+	if !config.StartHidden {
+		platWindow.Show()
+	}
 
 	// Allocate internal ID
 	internalID := a.windowManager.allocate()
@@ -423,7 +414,8 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 		surface:         ws,
 		platWindow:      platWindow,
 		headerAlignment: config.HeaderAlignment,
-		visible:         true,
+		visible:         !config.StartHidden,
+		startHidden:     config.StartHidden,
 	}
 
 	applyHeaderAlignment(platWindow, config.HeaderAlignment)
@@ -479,6 +471,32 @@ func (a *App) WindowCount() int {
 	return a.windowManager.count()
 }
 
+// platformWindowConfig is the platform part of a window Config, the same for
+// the primary window and NewWindow. api is the app's graphics API (window
+// transparency on DX12 goes through DirectComposition).
+func platformWindowConfig(config Config, api types.GraphicsAPI) platform.Config {
+	return platform.Config{
+		Title:       config.Title,
+		AppID:       config.AppID,
+		Width:       config.Width,
+		Height:      config.Height,
+		Resizable:   config.Resizable,
+		Fullscreen:  config.Fullscreen,
+		Frameless:   config.Frameless,
+		Transparent: config.Transparent,
+		UseDirectComposition: config.Transparent &&
+			api == GraphicsAPIDX12,
+		MinWidth:          config.MinWidth,
+		MinHeight:         config.MinHeight,
+		MaxWidth:          config.MaxWidth,
+		MaxHeight:         config.MaxHeight,
+		Icon:              config.Icon,
+		LayerShell:        layerShellFromConfig(config.LayerShell),
+		TabbingMode:       int(config.TabbingMode),
+		TabbingIdentifier: config.TabbingIdentifier,
+	}
+}
+
 // closeSecondaryWindow removes a secondary window and releases its GPU and
 // platform resources. The GPU surface is released on the render thread.
 // Does nothing if the window is the primary window (use Quit() instead).
@@ -500,18 +518,30 @@ func (a *App) closeSecondaryWindow(id WindowID) {
 	}
 
 	// Release GPU surface on the render thread.
-	if w.surface != nil {
+	if surface := w.surface; surface != nil {
 		a.renderLoop.RunOnRenderThreadVoid(func() {
-			w.surface.destroy()
+			surface.destroy()
 		})
+		w.surface = nil
 	}
 
-	// Destroy the platform window.
+	// Destroy the platform window. Hide it first: on Linux the primary
+	// window's Destroy is a no-op (the platform tears it down at shutdown),
+	// and it must not stay on screen showing its last frame while the app
+	// runs on with other windows.
 	if w.platWindow != nil {
+		w.platWindow.Hide()
 		w.platWindow.Destroy()
+		// A closed *Window must not reach a platform window again: on X11 a
+		// destroyed secondary window's methods fall through to the primary.
+		w.platWindow = nil
 	}
 
 	w.visible = false
+	if a.eventSource != nil {
+		// Touches on the closed window will never be released.
+		a.eventSource.resetGestureRecognizer()
+	}
 
 	if a.onAnyWindowClosed != nil {
 		a.onAnyWindowClosed(id)

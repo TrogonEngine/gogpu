@@ -145,8 +145,9 @@ func (g *GestureRecognizer) EndFrame() gpucontext.GestureEvent {
 			result.ZoomDelta = distance / g.gestureState.prevDistance
 		}
 
-		// Rotation delta: change in angle
-		result.RotationDelta = angle - g.gestureState.prevAngle
+		// Rotation delta: change in angle, taking the short way round so a
+		// turn across the ±π axis is a small step, not almost a full turn.
+		result.RotationDelta = wrapAngle(angle - g.gestureState.prevAngle)
 
 		// Translation delta: change in centroid
 		result.TranslationDelta = gpucontext.Point{
@@ -340,4 +341,16 @@ func (g *GestureRecognizer) calculate2DZoomDelta() gpucontext.Point {
 	}
 
 	return gpucontext.Point{X: zoomX, Y: zoomY}
+}
+
+// wrapAngle maps an angle difference in radians into (-π, π].
+func wrapAngle(a float64) float64 {
+	a = math.Mod(a, 2*math.Pi)
+	switch {
+	case a > math.Pi:
+		a -= 2 * math.Pi
+	case a <= -math.Pi:
+		a += 2 * math.Pi
+	}
+	return a
 }

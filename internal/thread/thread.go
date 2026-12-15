@@ -13,9 +13,11 @@
 package thread
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"sync/atomic"
 )
 
@@ -25,6 +27,27 @@ type Thread struct {
 	funcs   chan func()
 	done    chan struct{}
 	running atomic.Bool
+	goid    uint64 // ID of the goroutine that runs funcs, set before New returns
+}
+
+// currentGoroutineID returns the ID of the calling goroutine, read from the
+// header line of its stack trace ("goroutine N [...").
+func currentGoroutineID() uint64 {
+	var buf [64]byte
+	b := buf[:runtime.Stack(buf[:], false)]
+	b = bytes.TrimPrefix(b, []byte("goroutine "))
+	if i := bytes.IndexByte(b, ' '); i > 0 {
+		b = b[:i]
+	}
+	id, _ := strconv.ParseUint(string(b), 10, 64)
+	return id
+}
+
+// onThread reports whether the caller is the thread's own goroutine. A
+// synchronous call from there must run inline: queuing it would wait on
+// the very loop that is executing the caller.
+func (t *Thread) onThread() bool {
+	return t.goid != 0 && currentGoroutineID() == t.goid
 }
 
 // New creates a new thread and starts it.
@@ -44,6 +67,7 @@ func New() *Thread {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 
+		t.goid = currentGoroutineID()
 		close(ready) // Signal that thread is ready
 
 		for {
@@ -95,6 +119,9 @@ func (t *Thread) Call(f func() any) any {
 	if !t.running.Load() {
 		return nil
 	}
+	if t.onThread() {
+		return f()
+	}
 
 	done := make(chan threadResult, 1)
 	t.funcs <- func() {
@@ -114,6 +141,10 @@ func (t *Thread) Call(f func() any) any {
 // Any panic from f is re-panicked on the caller.
 func (t *Thread) CallVoid(f func()) {
 	if !t.running.Load() {
+		return
+	}
+	if t.onThread() {
+		f()
 		return
 	}
 
