@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	wgpu "github.com/trogonengine/gpu"
+	"github.com/trogonengine/platform/internal/compositor"
 	"github.com/trogonengine/platform/internal/platform"
 )
 
@@ -42,6 +43,7 @@ func init() {
 		l := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 		loggerPtr.Store(l)
 		platform.SetLogger(l)
+		compositor.SetLogger(l)
 		wgpu.SetLogger(l)
 		return
 	}
@@ -82,6 +84,7 @@ func SetLogger(l *slog.Logger) {
 	// Propagate to all subsystems so a single SetLogger() call
 	// enables logging across the entire stack.
 	platform.SetLogger(l)
+	compositor.SetLogger(l)
 	wgpu.SetLogger(l)
 }
 

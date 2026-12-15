@@ -1,11 +1,13 @@
 package gogpu
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/gogpu/gpucontext"
 	"github.com/trogonengine/platform/internal/platform"
+	"github.com/trogonengine/platform/internal/thread"
 )
 
 func TestWindowManager_AddGet(t *testing.T) {
@@ -547,5 +549,49 @@ func TestWindow_SetOnClose_PropagatesToPlatform(t *testing.T) {
 	}
 	if !called {
 		t.Error("original callback was not called")
+	}
+}
+
+type oneWindowManager struct {
+	platform.PlatformManager
+	win *destroyCountWindow
+}
+
+func (m *oneWindowManager) CreateWindow(platform.Config) (platform.PlatformWindow, error) {
+	return m.win, nil
+}
+
+type destroyCountWindow struct {
+	mockWindow
+	destroyed int
+}
+
+func (w *destroyCountWindow) Destroy() { w.destroyed++ }
+
+// NewWindow after the render thread stopped must fail instead of returning
+// a window with a nil surface.
+func TestNewWindow_RenderThreadStopped(t *testing.T) {
+	loop := thread.NewRenderLoop()
+	loop.Stop()
+
+	win := &destroyCountWindow{}
+	app := &App{
+		manager:       &oneWindowManager{win: win},
+		renderer:      &Renderer{},
+		windowManager: newWindowManager(),
+		renderLoop:    loop,
+	}
+	w, err := app.NewWindow(Config{})
+	if !errors.Is(err, thread.ErrStopped) {
+		t.Fatalf("NewWindow() error = %v, want ErrStopped", err)
+	}
+	if w != nil {
+		t.Fatalf("NewWindow() window = %v, want nil", w)
+	}
+	if win.destroyed != 1 {
+		t.Errorf("platform window destroyed %d times, want 1", win.destroyed)
+	}
+	if app.windowManager.count() != 0 {
+		t.Errorf("window count = %d, want 0", app.windowManager.count())
 	}
 }

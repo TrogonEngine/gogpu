@@ -1,8 +1,6 @@
 package gogpu
 
 import (
-	"log/slog"
-
 	"github.com/gogpu/gputypes"
 )
 
@@ -72,8 +70,13 @@ func (ws *RenderTarget) materializeIdentityPresent() {
 		return
 	}
 	ws.identityPresent = nil
+	// The texture may have been destroyed after PresentTexture deferred it.
+	if err := validateTexture(tex); err != nil {
+		slogger().Error("gogpu: deferred PresentTexture skipped", "err", err)
+		return
+	}
 	if err := ws.renderer.drawTexturedQuad(ws, tex, fullSurfaceQuad(ws)); err != nil {
-		slog.Error("gogpu: deferred PresentTexture draw failed", "err", err)
+		slogger().Error("gogpu: deferred PresentTexture draw failed", "err", err)
 	}
 }
 
@@ -97,7 +100,7 @@ func (r *Renderer) presentIdentityFrame(ws *RenderTarget) {
 			// e.g. llvmpipe): stop trying, keep the pipeline.
 			r.pixelPresent = false
 		}
-		slog.Debug("gogpu: identity present fell back to the pipeline", "err", err)
+		slogger().Debug("gogpu: identity present fell back to the pipeline", "err", err)
 	}
 	ws.materializeIdentityPresent()
 }
