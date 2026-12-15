@@ -142,4 +142,7 @@ type startupFrameRecorder struct {
 }
 
 // Count queued work without entering the native frame pool.
-func (r *startupFrameRecorder) RunOnRenderThreadVoid(func()) { r.calls++ }
+func (r *startupFrameRecorder) RunOnRenderThreadVoid(func()) error {
+	r.calls++
+	return nil
+}

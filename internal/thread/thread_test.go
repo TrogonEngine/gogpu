@@ -5,9 +5,11 @@ package thread
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -16,7 +18,10 @@ func TestCallReturnsValue(t *testing.T) {
 	th := New()
 	defer th.Stop()
 
-	got := th.Call(func() any { return 42 })
+	got, err := th.Call(func() any { return 42 })
+	if err != nil {
+		t.Fatalf("Call() error = %v", err)
+	}
 	if got != 42 {
 		t.Fatalf("Call() = %v, want 42", got)
 	}
@@ -27,7 +32,9 @@ func TestCallVoidRuns(t *testing.T) {
 	defer th.Stop()
 
 	ran := false
-	th.CallVoid(func() { ran = true })
+	if err := th.CallVoid(func() { ran = true }); err != nil {
+		t.Fatalf("CallVoid() error = %v", err)
+	}
 	if !ran {
 		t.Fatal("CallVoid did not run f")
 	}
@@ -112,6 +119,128 @@ func captureStderr(t *testing.T, fn func()) string {
 	return <-done
 }
 
+// waitOrFail fails the test if done is not closed within a few seconds.
+func waitOrFail(t *testing.T, done <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s hung", what)
+	}
+}
+
+// A CallVoid queued behind a busy worker must still complete when Stop
+// fires before the worker gets to it. The worker used to pick randomly
+// between the queue and Stop, so repeat to make a regression certain.
+func TestCallVoidQueuedBeforeStopCompletes(t *testing.T) {
+	for range 20 {
+		testCallVoidQueuedBeforeStop(t)
+	}
+}
+
+func testCallVoidQueuedBeforeStop(t *testing.T) {
+	t.Helper()
+	th := New()
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+	th.CallAsync(func() {
+		close(started)
+		<-release
+	})
+	<-started
+
+	var ran atomic.Bool
+	var callErr error
+	callDone := make(chan struct{})
+	go func() {
+		defer close(callDone)
+		callErr = th.CallVoid(func() { ran.Store(true) })
+	}()
+
+	// Wait until the call is queued behind the blocker.
+	deadline := time.Now().Add(5 * time.Second)
+	for len(th.funcs) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("CallVoid never queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	th.Stop()
+	close(release)
+
+	waitOrFail(t, callDone, "CallVoid queued before Stop")
+	if callErr != nil {
+		t.Fatalf("CallVoid() error = %v, want nil (queued before Stop)", callErr)
+	}
+	if !ran.Load() {
+		t.Fatal("CallVoid queued before Stop did not run f")
+	}
+	waitOrFail(t, th.exited, "worker exit")
+}
+
+func TestCallAfterStopReturnsErrStopped(t *testing.T) {
+	th := New()
+	th.Stop()
+
+	ran := false
+	got, err := th.Call(func() any { ran = true; return 1 })
+	if !errors.Is(err, ErrStopped) {
+		t.Fatalf("Call() error = %v, want ErrStopped", err)
+	}
+	if got != nil || ran {
+		t.Fatalf("Call() after Stop ran f (got=%v ran=%v)", got, ran)
+	}
+	if err := th.CallVoid(func() { ran = true }); !errors.Is(err, ErrStopped) || ran {
+		t.Fatalf("CallVoid() after Stop: err=%v ran=%v, want ErrStopped and not run", err, ran)
+	}
+}
+
+// Calls racing with Stop on a full queue must not block forever.
+func TestCallsDuringStopDoNotHang(t *testing.T) {
+	th := New()
+
+	release := make(chan struct{})
+	started := make(chan struct{})
+	th.CallAsync(func() {
+		close(started)
+		<-release
+	})
+	<-started
+
+	// Fill the queue so later sends would block.
+	for len(th.funcs) < cap(th.funcs) {
+		th.CallAsync(func() {})
+	}
+
+	const callers = 8
+	allDone := make(chan struct{})
+	var finished atomic.Int32
+	for range callers {
+		go func() {
+			_ = th.CallVoid(func() {})
+			if finished.Add(1) == callers {
+				close(allDone)
+			}
+		}()
+	}
+
+	th.Stop()
+	asyncDone := make(chan struct{})
+	go func() {
+		defer close(asyncDone)
+		for range 2 * cap(th.funcs) {
+			th.CallAsync(func() {})
+		}
+	}()
+	close(release)
+
+	waitOrFail(t, allDone, "CallVoid during Stop")
+	waitOrFail(t, asyncDone, "CallAsync after Stop")
+	waitOrFail(t, th.exited, "worker exit")
+}
+
 // A synchronous call made from the thread itself runs inline instead of
 // waiting on the loop that is executing it.
 func TestNestedCallsRunInline(t *testing.T) {
@@ -120,12 +249,21 @@ func TestNestedCallsRunInline(t *testing.T) {
 
 	done := make(chan any, 1)
 	go func() {
-		done <- th.Call(func() any {
+		got, err := th.Call(func() any {
 			var inner bool
-			th.CallVoid(func() { inner = true })
-			v := th.Call(func() any { return 7 })
+			if err := th.CallVoid(func() { inner = true }); err != nil {
+				return err
+			}
+			v, err := th.Call(func() any { return 7 })
+			if err != nil {
+				return err
+			}
 			return [2]any{inner, v}
 		})
+		if err != nil {
+			got = err
+		}
+		done <- got
 	}()
 	select {
 	case got := <-done:

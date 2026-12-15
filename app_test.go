@@ -583,7 +583,7 @@ func TestAppUpdateMouseStatePointerMove(t *testing.T) {
 
 type mockRenderLoop struct{}
 
-func (m *mockRenderLoop) RunOnRenderThreadVoid(fn func())              { fn() }
+func (m *mockRenderLoop) RunOnRenderThreadVoid(fn func()) error        { fn(); return nil }
 func (m *mockRenderLoop) Stop()                                        {}
 func (m *mockRenderLoop) RequestResize(w, h uint32)                    {}
 func (m *mockRenderLoop) ConsumePendingResize() (uint32, uint32, bool) { return 0, 0, false }

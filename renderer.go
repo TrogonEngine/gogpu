@@ -305,6 +305,9 @@ type Renderer struct {
 	trianglePipeline       *wgpu.RenderPipeline
 	trianglePipelineLayout *wgpu.PipelineLayout
 	triangleShader         *wgpu.ShaderModule
+	// trianglePipelineErr remembers a failed init so it is not retried
+	// every frame.
+	trianglePipelineErr error
 
 	// Textured quad pipeline resources (shared across all windows)
 	texQuadPipeline       *wgpu.RenderPipeline
@@ -314,6 +317,9 @@ type Renderer struct {
 	texQuadPipelineLayout *wgpu.PipelineLayout
 	texQuadUniformData    []byte
 	texQuadPipelineInited bool
+	// texQuadPipelineErr remembers a failed init so it is not retried every
+	// frame.
+	texQuadPipelineErr error
 
 	// Dedicated composition blit pipeline (ADR-067).
 	// Owns blit + composite pipelines, shader, layouts, sampler, uniform buffer.
@@ -979,7 +985,9 @@ func (r *Renderer) endFrameForSurface(ws *RenderTarget) bool {
 
 	ws.drawDebugOverlays()
 
-	ws.submitFrameEncoder(r)
+	if err := ws.submitFrameEncoder(r); err != nil {
+		slogger().Error("gogpu: submit frame failed", "err", err)
+	}
 	ws.frameNumber++
 	// Request frame callback BEFORE present (winit pre_present_notify pattern).
 	// Wayland spec: "The frame request will take effect on the next commit."
@@ -1358,22 +1366,21 @@ func (ws *RenderTarget) releaseTexQuadUniformChunks() {
 }
 
 // submitFrameEncoder finishes and submits the framework-owned shared encoder.
-func (ws *RenderTarget) submitFrameEncoder(r *Renderer) {
+// On failure the encoder is dropped and its work is lost.
+func (ws *RenderTarget) submitFrameEncoder(r *Renderer) error {
 	if err := ws.endTexturedQuadPass(); err != nil {
-		slogger().Error("finish textured quad render pass failed", "err", err)
-		return
+		return err
 	}
 	encoder := ws.frameEncoder
 	ws.frameEncoder = nil
 	if encoder == nil {
-		return
+		return nil
 	}
 	commands, err := encoder.Finish()
 	if err != nil {
-		slogger().Error("finish shared frame encoder failed", "err", err)
-		return
+		return fmt.Errorf("gogpu: finish shared frame encoder: %w", err)
 	}
-	r.submitTracked(commands)
+	return r.submitTracked(commands)
 }
 
 // endTexturedQuadPass closes the pass used by the current contiguous textured
@@ -1791,23 +1798,25 @@ func (ws *RenderTarget) flushClear(device *wgpu.Device, r *Renderer) bool {
 		return false
 	}
 
-	r.submitTracked(commands)
+	if err := r.submitTracked(commands); err != nil {
+		slogger().Error("submit clear failed", "err", err)
+		return false
+	}
 	return true
 }
 
 // submitTracked submits commands with non-blocking tracking.
 // The command buffer is stored and released only when GPU finishes using it.
 // BUG-GOGPU-004: HAL manages fences internally — single vkQueueSubmit per frame.
-func (r *Renderer) submitTracked(commands *wgpu.CommandBuffer) {
+func (r *Renderer) submitTracked(commands *wgpu.CommandBuffer) error {
 	subIdx, err := r.device.Queue().Submit(commands)
 	if err != nil {
 		if errors.Is(err, wgpu.ErrDeviceLost) {
 			r.recordDeviceLost(err)
 		}
-		slogger().Error("submit failed", "err", err)
 		// Never tracked, so nothing else frees it.
 		commands.Release()
-		return
+		return fmt.Errorf("gogpu: submit: %w", err)
 	}
 	// Where the backend exposes a health check (DX12's DEVICE_REMOVED
 	// diagnostics today; nil elsewhere), a lost device is detected here even
@@ -1816,6 +1825,7 @@ func (r *Renderer) submitTracked(commands *wgpu.CommandBuffer) {
 		r.recordDeviceLost(herr)
 	}
 	r.tracker.track(subIdx, commands)
+	return nil
 }
 
 // Size returns the current render target size.
@@ -1844,12 +1854,40 @@ func (r *Renderer) Backend() string {
 	return r.backendName
 }
 
-// initTrianglePipeline creates the built-in triangle render pipeline.
+// initTrianglePipeline creates the built-in triangle render pipeline. A
+// failure releases what was created and is returned again by later calls.
 func (r *Renderer) initTrianglePipeline() error {
 	if r.trianglePipeline != nil {
 		return nil // Already initialized
 	}
+	if r.trianglePipelineErr != nil {
+		return r.trianglePipelineErr
+	}
+	if err := r.createTrianglePipeline(); err != nil {
+		r.releaseTrianglePipeline()
+		r.trianglePipelineErr = err
+		return err
+	}
+	return nil
+}
 
+// releaseTrianglePipeline releases the built-in triangle pipeline resources.
+func (r *Renderer) releaseTrianglePipeline() {
+	if r.trianglePipeline != nil {
+		r.trianglePipeline.Release()
+		r.trianglePipeline = nil
+	}
+	if r.trianglePipelineLayout != nil {
+		r.trianglePipelineLayout.Release()
+		r.trianglePipelineLayout = nil
+	}
+	if r.triangleShader != nil {
+		r.triangleShader.Release()
+		r.triangleShader = nil
+	}
+}
+
+func (r *Renderer) createTrianglePipeline() error {
 	var err error
 
 	// Create shader module
@@ -1907,7 +1945,9 @@ func (r *Renderer) DrawTriangle(clearR, clearG, clearB, clearA float64) error {
 	// shared textured-quad encoder first so a triangle interleaved with quads
 	// cannot overtake the earlier draws while the quad pass is still open.
 	if ws.frameEncoder != nil {
-		ws.submitFrameEncoder(r)
+		if err := ws.submitFrameEncoder(r); err != nil {
+			return err
+		}
 	}
 
 	// Initialize pipeline on first use
@@ -1951,7 +1991,9 @@ func (r *Renderer) DrawTriangle(clearR, clearG, clearB, clearA float64) error {
 	}
 
 	// Submit with fence tracking (command buffer released when GPU done)
-	r.submitTracked(commands)
+	if err := r.submitTracked(commands); err != nil {
+		return err
+	}
 
 	// The triangle pass cleared the target itself, so an earlier Clear is
 	// superseded: applying it at EndFrame would paint over the triangle.
@@ -1962,12 +2004,56 @@ func (r *Renderer) DrawTriangle(clearR, clearG, clearB, clearA float64) error {
 }
 
 // initTexturedQuadPipeline creates the GPU resources for textured quad rendering.
-// This is called lazily on the first DrawTexture call.
+// This is called lazily on the first DrawTexture call. A failure releases
+// what was created and is returned again by later calls.
 func (r *Renderer) initTexturedQuadPipeline() error {
 	if r.texQuadPipelineInited {
 		return nil
 	}
+	if r.texQuadPipelineErr != nil {
+		return r.texQuadPipelineErr
+	}
+	if err := r.createTexturedQuadPipeline(); err != nil {
+		r.releaseTexturedQuadPipeline()
+		r.texQuadPipelineErr = err
+		return err
+	}
+	// Reuse the CPU-side payload while Queue.WriteBuffer copies it into the
+	// backend's staging/direct-write path. The GPU-visible data is still kept
+	// in per-draw dynamic slots above, so this scratch buffer is safe to reuse
+	// between calls on the render thread.
+	r.texQuadUniformData = make([]byte, texQuadUniformSize)
+	r.texQuadPipelineInited = true
+	return nil
+}
 
+// releaseTexturedQuadPipeline releases the textured quad pipeline resources.
+func (r *Renderer) releaseTexturedQuadPipeline() {
+	if r.texQuadPipeline != nil {
+		r.texQuadPipeline.Release()
+		r.texQuadPipeline = nil
+	}
+	if r.texQuadPipelineLayout != nil {
+		r.texQuadPipelineLayout.Release()
+		r.texQuadPipelineLayout = nil
+	}
+	if r.texQuadTextureLayout != nil {
+		r.texQuadTextureLayout.Release()
+		r.texQuadTextureLayout = nil
+	}
+	if r.texQuadUniformLayout != nil {
+		r.texQuadUniformLayout.Release()
+		r.texQuadUniformLayout = nil
+	}
+	if r.texQuadShader != nil {
+		r.texQuadShader.Release()
+		r.texQuadShader = nil
+	}
+	r.texQuadUniformData = nil
+	r.texQuadPipelineInited = false
+}
+
+func (r *Renderer) createTexturedQuadPipeline() error {
 	var err error
 
 	// Create shader module
@@ -2071,19 +2157,21 @@ func (r *Renderer) initTexturedQuadPipeline() error {
 	if err != nil {
 		return fmt.Errorf("gogpu: failed to create render pipeline: %w", err)
 	}
-
-	// Reuse the CPU-side payload while Queue.WriteBuffer copies it into the
-	// backend's staging/direct-write path. The GPU-visible data is still kept
-	// in per-draw dynamic slots above, so this scratch buffer is safe to reuse
-	// between calls on the render thread.
-	r.texQuadUniformData = make([]byte, texQuadUniformSize)
-	r.texQuadPipelineInited = true
 	return nil
 }
 
 // getOrCreateTexBindGroup returns a cached bind group for the texture, or creates one.
 // This avoids creating a new GPU bind group for every draw call with the same texture.
 func (r *Renderer) getOrCreateTexBindGroup(tex *Texture) (*wgpu.BindGroup, error) {
+	// A nil view would be cached as the nil key and served for every later
+	// destroyed texture.
+	if tex == nil {
+		return nil, ErrTextureNil
+	}
+	if tex.view == nil || tex.sampler == nil {
+		return nil, ErrTextureDestroyed
+	}
+
 	// Initialize cache lazily
 	if r.texBindGroupCache == nil {
 		r.texBindGroupCache = make(map[*wgpu.TextureView]*wgpu.BindGroup)
@@ -2291,11 +2379,16 @@ func (r *Renderer) RenderToImage(width, height int, draw func(*Context)) (*image
 	ctx := newContext(r, 1.0)
 	draw(ctx)
 	// Flush Context.Clear() calls that were deferred as a pending clear.
-	synthetic.flushClear(r.device, r)
+	if !synthetic.flushClear(r.device, r) {
+		synthetic.discardFrameEncoder()
+		return nil, errors.New("gogpu: RenderToImage: clear failed")
+	}
 	// Window frames submit their shared encoder in EndFrame. RenderToImage has
 	// no window lifecycle, so finish the synthetic frame before issuing the
 	// readback command buffer below.
-	synthetic.submitFrameEncoder(r)
+	if err := synthetic.submitFrameEncoder(r); err != nil {
+		return nil, fmt.Errorf("gogpu: RenderToImage: %w", err)
+	}
 
 	return r.renderToImageReadback(offscreen, texFmt, width, height)
 }
@@ -2379,10 +2472,15 @@ func (r *Renderer) readbackTexture(src *wgpu.Texture, width, height int, label s
 	if err != nil {
 		return fmt.Errorf("gogpu: %s: finish encoder: %w", label, err)
 	}
-	r.submitTracked(cmds)
+	if err := r.submitTracked(cmds); err != nil {
+		return fmt.Errorf("gogpu: %s: %w", label, err)
+	}
 
-	// Wait for the copy to land in the staging buffer.
+	// Wait for the copy to land in the staging buffer, then free the
+	// command buffers that completed: headless renderers have no EndFrame
+	// to triage the tracker.
 	r.device.Poll(wgpu.PollWait)
+	r.pollSubmissions()
 
 	pending, err := stagingBuf.MapAsync(wgpu.MapModeRead, 0, bufSize)
 	if err != nil {
@@ -2469,40 +2567,8 @@ func (r *Renderer) Destroy() {
 
 	r.destroyBlitPipeline()
 
-	// Release textured quad pipeline resources (reverse order)
-	if r.texQuadPipelineLayout != nil {
-		r.texQuadPipelineLayout.Release()
-		r.texQuadPipelineLayout = nil
-	}
-	if r.texQuadTextureLayout != nil {
-		r.texQuadTextureLayout.Release()
-		r.texQuadTextureLayout = nil
-	}
-	if r.texQuadUniformLayout != nil {
-		r.texQuadUniformLayout.Release()
-		r.texQuadUniformLayout = nil
-	}
-	r.texQuadUniformData = nil
-	if r.texQuadShader != nil {
-		r.texQuadShader.Release()
-		r.texQuadShader = nil
-	}
-	if r.texQuadPipeline != nil {
-		r.texQuadPipeline.Release()
-		r.texQuadPipeline = nil
-	}
-	if r.triangleShader != nil {
-		r.triangleShader.Release()
-		r.triangleShader = nil
-	}
-	if r.trianglePipeline != nil {
-		r.trianglePipeline.Release()
-		r.trianglePipeline = nil
-	}
-	if r.trianglePipelineLayout != nil {
-		r.trianglePipelineLayout.Release()
-		r.trianglePipelineLayout = nil
-	}
+	r.releaseTexturedQuadPipeline()
+	r.releaseTrianglePipeline()
 
 	// Destroy shared GPU resources in reverse order of creation
 	if r.device != nil {
@@ -2535,9 +2601,25 @@ func (r *Renderer) destroyBlitPipeline() {
 	r.blitPipeline.Destroy()
 }
 
+// destroyDebugOverlays releases the GPU resources of the built-in debug
+// overlays (damage, FPS). Overlays registered by other packages own their
+// resources and are left alone.
+func (ws *RenderTarget) destroyDebugOverlays() {
+	for _, ov := range ws.debugOverlays {
+		switch o := ov.(type) {
+		case *compositor.DamageDebugOverlay:
+			o.Destroy()
+		case *compositor.FPSDebugOverlay:
+			o.Destroy()
+		}
+	}
+	ws.debugOverlays = nil
+}
+
 // destroy releases all resources owned by this window surface.
 func (ws *RenderTarget) destroy() {
 	ws.discardFrameEncoder()
+	ws.destroyDebugOverlays()
 	ws.releaseTexQuadUniformChunks()
 	ws.releaseCompositionTexture()
 	if ws.pendingBlitBindGroup != nil {

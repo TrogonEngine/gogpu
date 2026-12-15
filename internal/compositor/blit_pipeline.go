@@ -53,16 +53,34 @@ type BlitPipeline struct {
 	compositePipeline *wgpu.RenderPipeline
 
 	Inited bool
+
+	// initErr remembers a failed Init so later calls do not retry (and
+	// re-create GPU objects) every frame. Destroy clears it.
+	initErr error
 }
 
 // Init creates the blit pipeline GPU resources. shaderSource is the
 // positionedQuadShaderSource from the root package (shared with texQuadPipeline).
-//
-//nolint:funlen // pipeline init is inherently sequential setup code
+// On failure every resource created so far is released and the error is
+// returned by later calls without retrying.
 func (bp *BlitPipeline) Init(device *wgpu.Device, surfaceFormat gputypes.TextureFormat, shaderSource string) error {
 	if bp.Inited {
 		return nil
 	}
+	if bp.initErr != nil {
+		return bp.initErr
+	}
+	if err := bp.init(device, surfaceFormat, shaderSource); err != nil {
+		bp.Destroy()
+		bp.initErr = err
+		return err
+	}
+	bp.Inited = true
+	return nil
+}
+
+//nolint:funlen // pipeline init is inherently sequential setup code
+func (bp *BlitPipeline) init(device *wgpu.Device, surfaceFormat gputypes.TextureFormat, shaderSource string) error {
 	bp.device = device
 
 	var err error
@@ -235,8 +253,6 @@ func (bp *BlitPipeline) Init(device *wgpu.Device, surfaceFormat gputypes.Texture
 	if err != nil {
 		return fmt.Errorf("compositor: composite pipeline: %w", err)
 	}
-
-	bp.Inited = true
 	return nil
 }
 
@@ -278,7 +294,9 @@ func (bp *BlitPipeline) Destroy() {
 		bp.compositePipeline.Release()
 		bp.compositePipeline = nil
 	}
+	bp.uniformData = nil
 	bp.Inited = false
+	bp.initErr = nil
 }
 
 // TextureLayout returns the texture bind group layout for creating per-frame

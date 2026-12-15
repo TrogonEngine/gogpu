@@ -112,6 +112,10 @@ type DamageDebugOverlay struct {
 	// Shared GPU pipeline resources -- lazy init on first Draw.
 	*OverlayPipeline
 
+	// pipelineErr remembers a failed pipeline init; the overlay then stops
+	// drawing instead of retrying every frame.
+	pipelineErr error
+
 	// Device is the GPU device for pipeline creation and uniform writes.
 	Device *wgpu.Device
 
@@ -120,6 +124,14 @@ type DamageDebugOverlay struct {
 
 	// Mode captures overlay vs log settings.
 	Mode DamageDebugMode
+}
+
+// Destroy releases the overlay's GPU pipeline resources. The overlay
+// re-creates them if it draws again.
+func (o *DamageDebugOverlay) Destroy() {
+	o.OverlayPipeline.Destroy()
+	o.OverlayPipeline = nil
+	o.pipelineErr = nil
 }
 
 // Name returns the overlay identifier for registration and env var filtering.
@@ -274,13 +286,10 @@ func (o *DamageDebugOverlay) renderBuiltIn(ctx gpucontext.DebugOverlayContext) {
 		return
 	}
 
-	if o.OverlayPipeline == nil || !o.Inited {
-		p, err := InitOverlayPipeline(o.Device, o.SurfaceFormat, "Damage", OverlayShaderSource)
-		if err != nil {
-			logger().Error("gogpu: damage overlay pipeline init failed", "err", err)
-			return
-		}
-		o.OverlayPipeline = p
+	var ok bool
+	ok, o.pipelineErr = ensureOverlayPipeline(&o.OverlayPipeline, o.pipelineErr, o.Device, o.SurfaceFormat, "Damage")
+	if !ok {
+		return
 	}
 
 	now := time.Now()

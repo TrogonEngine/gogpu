@@ -284,7 +284,10 @@ func (c *Context) SurfaceView() *wgpu.TextureView {
 	if !ws.flushClear(ws.renderer.device, ws.renderer) {
 		return nil
 	}
-	ws.submitFrameEncoder(ws.renderer)
+	if err := ws.submitFrameEncoder(ws.renderer); err != nil {
+		// The recorded work is lost; the view is still usable.
+		slogger().Error("submit shared frame encoder before SurfaceView failed", "err", err)
+	}
 	ws.surfaceExposed = true
 	ws.hasGPUWork = true
 	return ws.renderView()
@@ -337,8 +340,8 @@ func (c *Context) PresentTexture(tex any) error {
 	if !ok {
 		return fmt.Errorf("gogpu: PresentTexture expects *gogpu.Texture, got %T", tex)
 	}
-	if t == nil {
-		return fmt.Errorf("gogpu: PresentTexture called with nil *Texture")
+	if err := validateTexture(t); err != nil {
+		return fmt.Errorf("gogpu: PresentTexture: %w", err)
 	}
 	ws := c.activeSurface()
 	slogger().Debug("gogpu: PresentTexture",
