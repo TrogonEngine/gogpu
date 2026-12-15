@@ -84,7 +84,7 @@ func (c *Connection) randrRequest(ext *ExtensionInfo, minor uint8, words ...uint
 	e := NewEncoder(c.byteOrder)
 	e.PutUint8(ext.MajorOpcode)
 	e.PutUint8(minor)
-	e.PutUint16(uint16(1 + len(words))) //nolint:gosec // G115: a handful of words
+	e.PutUint16(uint16(1 + len(words))) // a handful of words
 	for _, w := range words {
 		e.PutUint32(w)
 	}
@@ -265,5 +265,5 @@ func (p *Platform) KeyLabel(evdev uint8) string {
 	if keymap == nil || evdev > 255-offset {
 		return ""
 	}
-	return KeysymLabel(keymap.KeycodeToKeysymGroup(evdev+offset, false, false, int(group)))
+	return KeysymLabel(keymap.KeycodeToKeysymGroup(evdev+offset, false, false, group))
 }

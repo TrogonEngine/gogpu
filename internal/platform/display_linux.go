@@ -101,7 +101,7 @@ func (p *x11Platform) KeyLabel(key gpucontext.Key) string {
 	if !ok {
 		return ""
 	}
-	return p.inner.KeyLabel(uint8(code)) //nolint:gosec // G115: codes are 1 to 255
+	return p.inner.KeyLabel(uint8(code)) // codes are 1 to 255
 }
 
 // KeyLabel reads the compositor's keymap, when libxkbcommon is there to.
