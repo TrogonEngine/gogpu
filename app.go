@@ -1825,7 +1825,11 @@ func (a *App) SetCursor(cursor gpucontext.CursorShape) {
 // Platform support:
 //   - Windows: Full support (ClipCursor + ShowCursor + SetCursorPos).
 //   - Linux/X11: Full support (XGrabPointer + XWarpPointer + invisible cursor).
-//   - Linux/Wayland: Stub (not yet implemented, requires pointer constraints protocol).
+//   - Linux/Wayland: zwp_pointer_constraints_v1 locks or confines the pointer,
+//     and zwp_relative_pointer_v1 reports the locked deltas. Wayland does not
+//     let a client warp the cursor, so a compositor without pointer
+//     constraints has no fallback: the mode stays Normal, which CursorMode
+//     reports.
 //   - macOS: Locked mode (NSCursor hide + CGWarpMouseCursorPosition to the window
 //     center + CGAssociateMouseAndMouseCursorPosition). The deltas are NSEvent
 //     deltaX/deltaY, which carry the system's pointer acceleration unless raw
