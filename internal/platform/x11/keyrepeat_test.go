@@ -45,6 +45,8 @@ func keyNames(t *testing.T, c *Connection, quiet time.Duration) []string {
 
 func TestKeyRepeatPairs(t *testing.T) {
 	const press, release = EventKeyPress, EventKeyRelease
+	otherWindow := keyWire(press, 38, 600)
+	binary.LittleEndian.PutUint32(otherWindow[12:], 8)
 	motion := make([]byte, 32)
 	motion[0] = EventMotionNotify
 	for _, tc := range []struct {
@@ -61,6 +63,15 @@ func TestKeyRepeatPairs(t *testing.T) {
 		{"a pair in two reads", false, [][]byte{
 			keyWire(press, 38, 100), keyWire(release, 38, 600), keyWire(press, 38, 600)[:10], keyWire(press, 38, 600)[10:],
 		}, []string{"+38", "+38"}},
+		{"another window", false, [][]byte{
+			slices.Concat(keyWire(press, 38, 100), keyWire(release, 38, 600), otherWindow),
+		}, []string{"+38", "-38", "+38"}},
+		{"last millisecond of a repeat", false, [][]byte{
+			slices.Concat(keyWire(release, 38, 600), keyWire(press, 38, 620)),
+		}, []string{"+38"}},
+		{"first millisecond of a new press", false, [][]byte{
+			slices.Concat(keyWire(release, 38, 600), keyWire(press, 38, 621)),
+		}, []string{"-38", "+38"}},
 		{"another key", false, [][]byte{
 			slices.Concat(keyWire(press, 38, 100), keyWire(release, 38, 600), keyWire(press, 39, 600)),
 		}, []string{"+38", "-38", "+39"}},
