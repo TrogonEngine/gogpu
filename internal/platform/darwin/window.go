@@ -24,6 +24,7 @@ type WindowConfig struct {
 	Fullscreen        bool
 	Frameless         bool
 	Transparent       bool
+	NoFocus           bool // Show does not make the window key
 	TabbingMode       int
 	TabbingIdentifier string
 }
@@ -38,6 +39,7 @@ type Window struct {
 	height      int
 	shouldClose bool
 	visible     bool
+	noFocus     bool // Show does not make the window key
 	delegate    ID
 	onClose     func() bool
 
@@ -91,6 +93,7 @@ func NewWindow(config WindowConfig) (*Window, error) {
 		height:           config.Height,
 		screenChangedCh:  make(chan struct{}, 1),
 		fullscreenOnShow: config.Fullscreen,
+		noFocus:          config.NoFocus,
 	}
 
 	// Calculate style mask
@@ -220,7 +223,11 @@ func (w *Window) Show() {
 	}
 
 	// Make key and order front (nil sender)
-	w.nsWindow.SendPtr(selectors.makeKeyAndOrderFront, 0)
+	show := selectors.makeKeyAndOrderFront
+	if w.noFocus {
+		show = selectors.orderFront
+	}
+	w.nsWindow.SendPtr(show, 0)
 	w.visible = true
 	fullscreen := w.fullscreenOnShow
 	w.fullscreenOnShow = false

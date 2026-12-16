@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`Config.NoFocus`.** Shows a window without taking the keyboard focus from the program that has it: on Windows, on
+  macOS, and on X11 where the window manager follows `_NET_WM_USER_TIME`. Wayland leaves the focus to the compositor.
 - **`App.SetVSync` and `App.VSync`.** Waiting for the display can change while the app runs; the primary window's
   surface takes the new present mode with its next frame.
 - **`App.Monitors` and `App.SetFullscreenOn`** (Linux). Lists the connected displays with their position, size and
