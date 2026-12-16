@@ -2,7 +2,7 @@
 
 Desktop windows, input and frame presentation for Trogon, in Go without cgo. [gpu](https://github.com/TrogonEngine/gpu) does the rendering and compute.
 
-[Guide](https://trogonengine.github.io/guide/#platform) · [All modules](https://trogonengine.github.io/#modules) · Fork of [gogpu/gogpu](https://github.com/gogpu/gogpu)
+[Documentation](https://trogonengine.github.io/docs/platform/) · [All modules](https://trogonengine.github.io/docs/#modules) · Fork of [gogpu/gogpu](https://github.com/gogpu/gogpu)
 
 ## Install
 
