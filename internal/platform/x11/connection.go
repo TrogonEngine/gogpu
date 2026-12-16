@@ -108,6 +108,10 @@ type Connection struct {
 
 	// Event queue
 	eventQ *eventQueue
+
+	// detectableRepeat is set when the server leaves out the release before
+	// each auto-repeat press. Otherwise the reader drops it.
+	detectableRepeat atomic.Bool
 }
 
 // Connect establishes a connection to the X server using the DISPLAY environment variable.
@@ -485,6 +489,9 @@ func (c *Connection) readerLoop() {
 		default:
 			// Event
 			event, err := c.parseEvent(buf)
+			if release, ok := event.(*KeyReleaseEvent); ok && c.repeats(release) {
+				continue
+			}
 			if err == nil && event != nil {
 				demuxedEvents++
 				c.eventQ.push(event)

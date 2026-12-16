@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **X11: a held key looked like it was let go and pressed again at every repeat** on servers without detectable
+  auto-repeat. The releases between the repeats are left out now, as they are everywhere else.
 - **macOS: a Command shortcut typed its letter while the input method was enabled.**
 - **Linux: looking up a key's symbol without modifiers crashed in libxkbcommon.** The call passed NULL where the library
   writes its result.
