@@ -482,7 +482,6 @@ func TestDarwinSelectorsRegistered(t *testing.T) {
 		"modifierFlags",
 		"keyCode",
 		"characters",
-		"charactersIgnoringModifiers",
 		"isARepeat",
 		"buttonNumber",
 		"scrollingDeltaX",

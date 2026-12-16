@@ -16,13 +16,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   platforms return `ErrDisplayUnsupported`.
 - **`App.KeyLabel`** (Linux). Returns the character the active keyboard layout prints on a key, for key prompts.
 
+- **Key events carry the text of the keyboard layout.** `gpucontext.KeyEvent.LayoutText`, in `App.PollInputEvent` and
+  the `EventSource` callbacks, is what the key types with Shift and Caps Lock applied, and Ctrl, Alt and Command
+  ignored. Control text is kept (Enter `"\r"`, Tab `"\t"`, Escape `"\x1b"`). It is empty on a release and for a key
+  without text. Works on Windows, macOS, X11 and Wayland; from gogpu 0.56.3.
+
 ### Fixed
 
+- **macOS: a Command shortcut typed its letter while the input method was enabled.**
 - **Linux: looking up a key's symbol without modifiers crashed in libxkbcommon.** The call passed NULL where the library
   writes its result.
 
 ### Changed
 
+- **Go 1.27 or newer is required** (was 1.25), because gpucontext v0.32.2 and later and gputypes v0.9.3 need it.
+- **`EventSource.OnKeyPress` and `OnKeyRelease` take a `gpucontext.KeyEvent`**, from gpucontext v0.32.3, in place of a
+  key and its modifiers. `Window.SetOnKeyPress` and `SetOnKeyRelease` are unchanged.
 - **`App.FontScale` is the text size that the person chose in the system's settings**, on top of `ScaleFactor` and
   without anything of it. On Windows it returned the scale of the display, and is now "Text size" of the accessibility
   settings. On Linux it asks the desktop portal (`text-scaling-factor`) in the background, so that start-up waits for

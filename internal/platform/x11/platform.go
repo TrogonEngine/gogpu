@@ -79,6 +79,11 @@ type PlatformEvent struct {
 	Key  gpucontext.Key
 	Mods gpucontext.Modifiers
 
+	// LayoutText (EventTypeKeyDown): the text the active keyboard layout
+	// assigns to the key press, with Shift and Caps Lock applied and Ctrl/Alt
+	// ignored; control text the layout assigns is kept. Empty on release.
+	LayoutText string
+
 	// Character input (EventTypeChar)
 	Char rune
 
@@ -1959,12 +1964,12 @@ func (w *x11Window) dispatchScrollEvent(ev gpucontext.ScrollEvent) {
 }
 
 // dispatchKeyEvent pushes a keyboard event to the event queue.
-func (w *x11Window) dispatchKeyEvent(key gpucontext.Key, mods gpucontext.Modifiers, pressed bool) {
+func (w *x11Window) dispatchKeyEvent(key gpucontext.Key, mods gpucontext.Modifiers, pressed bool, layoutText string) {
 	evType := EventTypeKeyDown
 	if !pressed {
 		evType = EventTypeKeyUp
 	}
-	w.queueEvent(PlatformEvent{Type: evType, Key: key, Mods: mods})
+	w.queueEvent(PlatformEvent{Type: evType, Key: key, Mods: mods, LayoutText: layoutText})
 }
 
 // handleKeyEvent processes a key press or release event.
@@ -1981,12 +1986,6 @@ func (p *Platform) handleKeyEvent(w *x11Window, keycode uint8, state uint16, pre
 	w.modifiers = mods
 	w.eventMu.Unlock()
 
-	// X11 keycodes are evdev keycodes offset by 8. A key without a Key
-	// value (ABNT2 /?, some vendor keys) still types its text and still
-	// feeds Compose; it only has no KeyDown/KeyUp of its own.
-	if key := x11KeycodeToKey(keycode); key != gpucontext.KeyUnknown {
-		w.dispatchKeyEvent(key, mods, pressed)
-	}
 	// ISO_Level3_Shift (AltGr) sets Mod5 on standard XKB layouts.
 	level3 := state&x11ModMod5 != 0
 
@@ -2001,6 +2000,17 @@ func (p *Platform) handleKeyEvent(w *x11Window, keycode uint8, state uint16, pre
 	group := p.xkbGroup
 	preferServerKeymap := p.preferServerKeymap
 	p.mu.Unlock()
+
+	// X11 keycodes are evdev keycodes offset by 8. A key without a Key
+	// value (ABNT2 /?, some vendor keys) still types its text and still
+	// feeds Compose; it only has no KeyDown/KeyUp of its own.
+	if key := x11KeycodeToKey(keycode); key != gpucontext.KeyUnknown {
+		layoutText := ""
+		if pressed {
+			layoutText = layoutTextForKey(keycode, mods, level3, group, xkbState, keymap, preferServerKeymap)
+		}
+		w.dispatchKeyEvent(key, mods, pressed, layoutText)
+	}
 
 	if pressed {
 		// Dead keys and the Compose key: the key goes through xkbcommon's
@@ -2080,6 +2090,42 @@ func (p *Platform) noteEventTime(event Event) {
 // are not.
 func IsTextRune(r rune) bool {
 	return r >= 0x20 && (r < 0x7f || r >= 0xa0)
+}
+
+// layoutTextForKey answers LayoutText for a pressed key: the text the active
+// layout prints with Shift, Caps Lock and level 3 (AltGr) applied and Ctrl,
+// Alt and Meta not applied. The xkb state answers its untransformed layout
+// keysyms (KeyGetLayoutText): xkb_state_key_get_utf8 applies the Control
+// keysym transformation (Ctrl+A becomes 0x01), which a shortcut description
+// must not. A dead key with spacing text answers it through its keysym;
+// control text the layout assigns (Return "\r", Tab "\t", Escape "\x1b") is
+// kept. The core-keymap fallback has no level-3 columns, so an AltGr press
+// there answers "" rather than base or shifted text known to be wrong.
+func layoutTextForKey(keycode uint8, mods gpucontext.Modifiers, altGr bool, group int, xkbState *xkbcommon.Handle, keymap *KeyboardMapping, preferServerKeymap bool) string {
+	evdevKey := uint32(keycode) - 8
+	if preferServerKeymap && keymap != nil {
+		if altGr {
+			return ""
+		}
+		sym := keymap.KeycodeToKeysymGroup(keycode, mods&gpucontext.ModShift != 0, mods&gpucontext.ModCapsLock != 0, group)
+		return LayoutTextFromKeysym(sym)
+	}
+	if xkbState != nil && xkbState.Ready() {
+		if s := xkbState.KeyGetLayoutText(evdevKey); s != "" {
+			return s
+		}
+		if sym := Keysym(xkbState.KeyGetOneSym(evdevKey)); sym != 0 {
+			return LayoutTextFromKeysym(sym)
+		}
+	}
+	if keymap != nil {
+		if altGr {
+			return ""
+		}
+		sym := keymap.KeycodeToKeysymGroup(keycode, mods&gpucontext.ModShift != 0, mods&gpucontext.ModCapsLock != 0, group)
+		return LayoutTextFromKeysym(sym)
+	}
+	return ""
 }
 
 // dispatchComposedText feeds a pressed key's keysym to xkbcommon's compose
