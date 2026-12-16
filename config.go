@@ -116,6 +116,10 @@ type Config struct {
 	// adapter. Zero keeps the default device request.
 	OptionalFeatures gputypes.Features
 
+	// RequiredFeatures must all be available for device creation to succeed.
+	// Supported OptionalFeatures are enabled in addition to this set.
+	RequiredFeatures gputypes.Features
+
 	// RenderMode controls 2D rendering path selection (ADR-020).
 	// RenderModeAuto (default): CPU rasterizer on software adapter, GPU on real hardware.
 	// Can be overridden via GOGPU_RENDER_MODE=auto|cpu|gpu environment variable.
@@ -421,6 +425,14 @@ func (c Config) WithTransparent(transparent bool) Config {
 // before using an optional rendering path.
 func (c Config) WithOptionalFeatures(features gputypes.Features) Config {
 	c.OptionalFeatures = features
+	return c
+}
+
+// WithRequiredFeatures sets the optional GPU features the device is created
+// with. See Config.RequiredFeatures; the features are requested as a set, so
+// call it once with everything the app needs rather than once per feature.
+func (c Config) WithRequiredFeatures(features gputypes.Features) Config {
+	c.RequiredFeatures = features
 	return c
 }
 
