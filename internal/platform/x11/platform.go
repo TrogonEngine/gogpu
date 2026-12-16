@@ -1063,29 +1063,7 @@ func (p *Platform) handleEvent(event Event) PlatformEvent {
 	switch e := event.(type) {
 	case *ConfigureNotifyEvent:
 		if e.Window == w.window {
-			newWidth := int(e.Width)
-			newHeight := int(e.Height)
-			w.eventMu.Lock()
-			changed := newWidth != w.width || newHeight != w.height
-			if changed {
-				w.width = newWidth
-				w.height = newHeight
-			}
-			// A minimized window reports 0x0; the restore reports the size.
-			minimized := w.minimized != 0
-			locked := w.cursorMode == 1 && w.cursorGrabbed
-			w.eventMu.Unlock()
-			if locked {
-				// The window changed or moved under the pointer.
-				p.centerLockedPointer(w)
-			}
-			if changed && !minimized {
-				return PlatformEvent{
-					Type:   EventTypeResize,
-					Width:  newWidth,
-					Height: newHeight,
-				}
-			}
+			return p.handleConfigureNotify(w, e)
 		}
 
 	case *ClientMessageEvent:
@@ -2928,6 +2906,27 @@ func (p *Platform) handleFocusIn(w *x11Window) {
 	if mode != 0 {
 		p.SetCursorMode(mode)
 	}
+}
+
+// handleConfigureNotify takes the new size of w, and starts a pointer lock
+// over: the window changed or moved under the pointer.
+func (p *Platform) handleConfigureNotify(w *x11Window, e *ConfigureNotifyEvent) PlatformEvent {
+	newWidth, newHeight := int(e.Width), int(e.Height)
+	w.eventMu.Lock()
+	changed := newWidth != w.width || newHeight != w.height
+	w.width, w.height = newWidth, newHeight
+	// A minimized window reports 0x0; the restore reports the size.
+	minimized := w.minimized != 0
+	locked := w.cursorMode == 1 && w.cursorGrabbed
+	w.eventMu.Unlock()
+
+	if locked {
+		p.centerLockedPointer(w)
+	}
+	if !changed || minimized {
+		return PlatformEvent{Type: EventTypeNone}
+	}
+	return PlatformEvent{Type: EventTypeResize, Width: newWidth, Height: newHeight}
 }
 
 // setGrabbed notes whether the pointer grab is active. Must be called with
