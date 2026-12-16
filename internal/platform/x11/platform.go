@@ -1974,11 +1974,6 @@ func (w *x11Window) dispatchKeyEvent(key gpucontext.Key, mods gpucontext.Modifie
 
 // handleKeyEvent processes a key press or release event.
 // X11 keycodes = evdev keycodes + 8.
-//
-// Text input uses xkbcommon when available (handles AltGr/Level3 correctly).
-// Falls back to manual KeycodeToKeysymGroup (no AltGr support) if xkbcommon is unavailable.
-// With xkbcommon, a dead key or the Compose key types nothing, and the key
-// completing its sequence types the sequence's text.
 func (p *Platform) handleKeyEvent(w *x11Window, keycode uint8, state uint16, pressed bool) {
 	mods := extractModifiers(state)
 
@@ -1988,9 +1983,6 @@ func (p *Platform) handleKeyEvent(w *x11Window, keycode uint8, state uint16, pre
 
 	// ISO_Level3_Shift (AltGr) sets Mod5 on standard XKB layouts.
 	level3 := state&x11ModMod5 != 0
-
-	// Evdev keycode for xkbcommon: X11 keycode - 8
-	evdevKey := uint32(keycode) - 8
 
 	// Text input uses the connected server's mapping for remote/compatibility
 	// servers, otherwise xkbcommon with the server mapping as fallback.
@@ -2013,49 +2005,71 @@ func (p *Platform) handleKeyEvent(w *x11Window, keycode uint8, state uint16, pre
 	}
 
 	if pressed {
-		// Dead keys and the Compose key: the key goes through xkbcommon's
-		// compose table first, with the keysym of the mapping its text comes from.
-		var keysym Keysym
-		if preferServerKeymap && keymap != nil {
-			keysym = keymap.KeycodeToKeysymGroup(keycode, mods&gpucontext.ModShift != 0, mods&gpucontext.ModCapsLock != 0, group)
-		}
-		if keysym == 0 || keysym == KeysymVoidSymbol {
-			keysym = Keysym(xkbState.KeyGetOneSym(evdevKey))
-		}
-		if dispatchComposedText(w, xkbState, keysym) {
-			return
-		}
+		typeKeyText(w, xkbState, keymap, keycode, mods, group, level3, preferServerKeymap)
+	}
+}
 
-		dispatched := false
+// typeKeyText queues the text a key press types, if any.
+//
+// Text input uses xkbcommon when available (handles AltGr/Level3 correctly).
+// Falls back to manual KeycodeToKeysymGroup (no AltGr support) if xkbcommon is unavailable.
+// With xkbcommon, a dead key or the Compose key types nothing, and the key
+// completing its sequence types the sequence's text.
+func typeKeyText(
+	w *x11Window,
+	xkbState *xkbcommon.Handle,
+	keymap *KeyboardMapping,
+	keycode uint8,
+	mods gpucontext.Modifiers,
+	group int,
+	level3 bool,
+	preferServerKeymap bool,
+) {
+	// Evdev keycode for xkbcommon: X11 keycode - 8
+	evdevKey := uint32(keycode) - 8
 
-		// Remote and compatibility X servers own the effective keymap. Consulting
-		// their wire-protocol mapping first avoids translating with an unrelated
-		// client-host layout.
-		if preferServerKeymap {
-			dispatched = dispatchServerKeymapText(w, keymap, keycode, mods, group, level3)
-		}
+	// Dead keys and the Compose key: the key goes through xkbcommon's
+	// compose table first, with the keysym of the mapping its text comes from.
+	var keysym Keysym
+	if preferServerKeymap && keymap != nil {
+		keysym = keymap.KeycodeToKeysymGroup(keycode, mods&gpucontext.ModShift != 0, mods&gpucontext.ModCapsLock != 0, group)
+	}
+	if keysym == 0 || keysym == KeysymVoidSymbol {
+		keysym = Keysym(xkbState.KeyGetOneSym(evdevKey))
+	}
+	if dispatchComposedText(w, xkbState, keysym) {
+		return
+	}
 
-		// Primary: xkbcommon (handles AltGr/Level3 and all layouts correctly).
-		// State is synced via UpdateMask from XkbStateNotify events (winit pattern).
-		// Do NOT call UpdateKey here — winit never does on X11.
-		if !dispatched && xkbState != nil && xkbState.Ready() {
-			s := xkbState.KeyGetUtf8(evdevKey)
-			if s != "" {
-				for _, r := range s {
-					if IsTextRune(r) {
-						w.queueEvent(PlatformEvent{Type: EventTypeChar, Char: r})
-						dispatched = true
-					}
+	dispatched := false
+
+	// Remote and compatibility X servers own the effective keymap. Consulting
+	// their wire-protocol mapping first avoids translating with an unrelated
+	// client-host layout.
+	if preferServerKeymap {
+		dispatched = dispatchServerKeymapText(w, keymap, keycode, mods, group, level3)
+	}
+
+	// Primary: xkbcommon (handles AltGr/Level3 and all layouts correctly).
+	// State is synced via UpdateMask from XkbStateNotify events (winit pattern).
+	// Do NOT call UpdateKey here — winit never does on X11.
+	if !dispatched && xkbState != nil && xkbState.Ready() {
+		s := xkbState.KeyGetUtf8(evdevKey)
+		if s != "" {
+			for _, r := range s {
+				if IsTextRune(r) {
+					w.queueEvent(PlatformEvent{Type: EventTypeChar, Char: r})
+					dispatched = true
 				}
 			}
 		}
+	}
 
-		// Fallback: manual lookup with group-aware keysym resolution.
-		// Covers cases where xkb_keymap_new_from_names(NULL) doesn't include
-		// the user's configured layouts (e.g., Russian via desktop settings).
-		if !dispatched {
-			dispatchServerKeymapText(w, keymap, keycode, mods, group, level3)
-		}
+	// Fallback: manual lookup with group-aware keysym resolution.
+	// Covers cases where xkb_keymap_new_from_names(NULL) doesn't include
+	// the user's configured layouts (e.g., Russian via desktop settings).
+	if !dispatched {
+		dispatchServerKeymapText(w, keymap, keycode, mods, group, level3)
 	}
 }
 
