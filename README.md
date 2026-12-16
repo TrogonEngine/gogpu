@@ -4,7 +4,7 @@ TrogonEngine uses this fork of [gogpu/gogpu](https://github.com/gogpu/gogpu) for
 
 ## Open a window
 
-With Go 1.25 or later and a desktop display, run the [triangle example](examples/triangle/main.go) from the repository root.
+With Go 1.27 or later and a desktop display, run the [triangle example](examples/triangle/main.go) from the repository root.
 
 ```sh
 go run ./examples/triangle

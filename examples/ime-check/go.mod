@@ -1,6 +1,6 @@
 module github.com/trogonengine/platform/examples/ime-check
 
-go 1.25.0
+go 1.27.0
 
 require (
 	github.com/gogpu/gpucontext v0.32.1
