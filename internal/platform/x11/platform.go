@@ -165,9 +165,10 @@ type x11Window struct {
 	cursorMode      int
 	savedMouseX     float64 // saved position before locking
 	savedMouseY     float64
-	cursorCenterX   int16 // window center for warp-back in locked mode
+	cursorCenterX   int16 // where locked mode warps the pointer back to: the window center
 	cursorCenterY   int16
-	cursorGrabbed   bool // whether XGrabPointer is active
+	lock            pointerLock
+	cursorGrabbed   bool // whether XGrabPointer is active (written under Platform.mu and eventMu)
 	grabOwnerEvents bool // owner_events of the active locked-mode grab
 
 	// rawMotion is true while XI_RawMotion is selected on the root window
@@ -1062,24 +1063,7 @@ func (p *Platform) handleEvent(event Event) PlatformEvent {
 	switch e := event.(type) {
 	case *ConfigureNotifyEvent:
 		if e.Window == w.window {
-			newWidth := int(e.Width)
-			newHeight := int(e.Height)
-			w.eventMu.Lock()
-			changed := newWidth != w.width || newHeight != w.height
-			if changed {
-				w.width = newWidth
-				w.height = newHeight
-			}
-			// A minimized window reports 0x0; the restore reports the size.
-			minimized := w.minimized != 0
-			w.eventMu.Unlock()
-			if changed && !minimized {
-				return PlatformEvent{
-					Type:   EventTypeResize,
-					Width:  newWidth,
-					Height: newHeight,
-				}
-			}
+			return p.handleConfigureNotify(w, e)
 		}
 
 	case *ClientMessageEvent:
@@ -1189,32 +1173,19 @@ func (p *Platform) handleMotionNotify(w *x11Window, e *MotionNotifyEvent) {
 	x, y := p.physicalToLogical(float64(e.EventX), float64(e.EventY))
 
 	w.eventMu.Lock()
-	cursorMode := w.cursorMode
+	locked := w.cursorMode == 1 && w.cursorGrabbed // a focus loss releases the grab
 	rawMotion := w.rawMotion
-	centerX := float64(w.cursorCenterX)
-	centerY := float64(w.cursorCenterY)
 	w.mouseX = x
 	w.mouseY = y
 	w.buttons = extractButtons(e.State)
 	w.modifiers = extractModifiers(e.State)
 	w.eventMu.Unlock()
 
-	// In locked mode, compute delta from center and warp back. The center
-	// is in physical pixels, like the event: compare there, then report the
-	// delta in logical units.
-	if cursorMode == 1 {
-		physDX := float64(e.EventX) - centerX
-		physDY := float64(e.EventY) - centerY
-
-		// Skip the warp-back event (delta=0)
+	if locked {
+		physDX, physDY := p.lockedMotion(w, e)
 		if physDX == 0 && physDY == 0 {
-			return
+			return // the warp back, not motion
 		}
-		deltaX, deltaY := p.physicalToLogical(physDX, physDY)
-
-		// Warp cursor back to center
-		_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0,
-			int16(centerX), int16(centerY))
 
 		// With raw motion, XI_RawMotion reports this movement (see
 		// handleXIRawMotion); the warp only keeps the pointer centered.
@@ -1222,7 +1193,8 @@ func (p *Platform) handleMotionNotify(w *x11Window, e *MotionNotifyEvent) {
 			return
 		}
 
-		// Emit event with relative deltas
+		// Emit event with relative deltas, in logical units.
+		deltaX, deltaY := p.physicalToLogical(float64(physDX), float64(physDY))
 		ev := w.createPointerEvent(gpucontext.PointerMove, gpucontext.ButtonNone, x, y, e.State)
 		ev.DeltaX = deltaX
 		ev.DeltaY = deltaY
@@ -2865,10 +2837,6 @@ func (p *Platform) SetCursorMode(mode int) {
 			w.savedMouseY = w.mouseY
 		}
 
-		// Compute window center
-		w.cursorCenterX = int16(w.width / 2)
-		w.cursorCenterY = int16(w.height / 2)
-
 		// Create invisible cursor if not already created (process-level resource)
 		if p.blankCursorID == 0 {
 			p.createBlankCursor(w)
@@ -2877,27 +2845,26 @@ func (p *Platform) SetCursorMode(mode int) {
 		// Grab pointer with invisible cursor, confined to our window
 		p.grabLockedPointer(w, !wantsRawMotion(p.rawMouseMotion, p.xi != nil, mode, true))
 
-		// Warp to center
-		_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0, w.cursorCenterX, w.cursorCenterY)
+		p.centerLockedPointer(w)
 
 	case 2: // Confined
 		// Grab pointer with normal cursor, confined to window
 		grabMask := uint16(EventMaskPointerMotion | EventMaskButtonPress | EventMaskButtonRelease)
 		_, _ = p.conn.GrabPointer(true, w.window, grabMask,
 			GrabModeAsync, GrabModeAsync, w.window, 0, 0)
-		w.cursorGrabbed = true
+		w.setGrabbed(true)
 
 		// Restore cursor position if coming from locked mode
 		if oldMode == 1 {
 			sx, sy := p.logicalToPhysical(w.savedMouseX, w.savedMouseY)
-			_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0, int16(sx), int16(sy))
+			_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0, int16(math.Round(sx)), int16(math.Round(sy)))
 		}
 
 	default: // Normal (0)
 		// Release pointer grab
 		if w.cursorGrabbed {
 			_ = p.conn.UngrabPointer(0)
-			w.cursorGrabbed = false
+			w.setGrabbed(false)
 		}
 
 		// Restore cursor (revert to normal)
@@ -2906,7 +2873,7 @@ func (p *Platform) SetCursorMode(mode int) {
 		// Restore mouse position if coming from locked mode
 		if oldMode == 1 {
 			sx, sy := p.logicalToPhysical(w.savedMouseX, w.savedMouseY)
-			_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0, int16(sx), int16(sy))
+			_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0, int16(math.Round(sx)), int16(math.Round(sy)))
 		}
 	}
 }
@@ -2941,6 +2908,35 @@ func (p *Platform) handleFocusIn(w *x11Window) {
 	}
 }
 
+// handleConfigureNotify takes the new size of w, and starts a pointer lock
+// over: the window changed or moved under the pointer.
+func (p *Platform) handleConfigureNotify(w *x11Window, e *ConfigureNotifyEvent) PlatformEvent {
+	newWidth, newHeight := int(e.Width), int(e.Height)
+	w.eventMu.Lock()
+	changed := newWidth != w.width || newHeight != w.height
+	w.width, w.height = newWidth, newHeight
+	// A minimized window reports 0x0; the restore reports the size.
+	minimized := w.minimized != 0
+	locked := w.cursorMode == 1 && w.cursorGrabbed
+	w.eventMu.Unlock()
+
+	if locked {
+		p.centerLockedPointer(w)
+	}
+	if !changed || minimized {
+		return PlatformEvent{Type: EventTypeNone}
+	}
+	return PlatformEvent{Type: EventTypeResize, Width: newWidth, Height: newHeight}
+}
+
+// setGrabbed notes whether the pointer grab is active. Must be called with
+// Platform.mu held.
+func (w *x11Window) setGrabbed(on bool) {
+	w.eventMu.Lock()
+	w.cursorGrabbed = on
+	w.eventMu.Unlock()
+}
+
 // handleFocusOut releases cursor grab when window loses focus.
 func (p *Platform) handleFocusOut(w *x11Window) {
 	p.mu.Lock()
@@ -2948,7 +2944,7 @@ func (p *Platform) handleFocusOut(w *x11Window) {
 
 	if w.cursorGrabbed && p.conn != nil {
 		_ = p.conn.UngrabPointer(0)
-		w.cursorGrabbed = false
+		w.setGrabbed(false)
 	}
 	p.syncRawMotion(w)
 }
@@ -2999,7 +2995,7 @@ func (p *Platform) grabLockedPointer(w *x11Window, ownerEvents bool) {
 	grabMask := uint16(EventMaskPointerMotion | EventMaskButtonPress | EventMaskButtonRelease)
 	_, _ = p.conn.GrabPointer(ownerEvents, w.window, grabMask,
 		GrabModeAsync, GrabModeAsync, w.window, p.blankCursorID, 0)
-	w.cursorGrabbed = true
+	w.setGrabbed(true)
 	w.grabOwnerEvents = ownerEvents
 }
 

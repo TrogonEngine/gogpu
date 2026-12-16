@@ -243,9 +243,11 @@ func getAuth(family uint16, address []byte, displayNum string) (name string, dat
 }
 
 // matchesAuthEntry checks if an auth entry matches the connection parameters.
-// Uses binary address comparison (like libXau's XauGetBestAuthByAddr).
+// Like libXau's XauGetBestAuthByAddr it compares addresses as bytes and takes
+// an entry without a display number for every display: mutter writes the cookie
+// of its Xwayland that way.
 func matchesAuthEntry(entry AuthEntry, family uint16, address []byte, displayNum string) bool {
-	if entry.Number != displayNum {
+	if entry.Number != "" && entry.Number != displayNum {
 		return false
 	}
 
