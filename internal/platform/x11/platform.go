@@ -79,6 +79,11 @@ type PlatformEvent struct {
 	Key  gpucontext.Key
 	Mods gpucontext.Modifiers
 
+	// LayoutText (EventTypeKeyDown): the text the active keyboard layout
+	// assigns to the key press, with Shift and Caps Lock applied and Ctrl/Alt
+	// ignored; control text the layout assigns is kept. Empty on release.
+	LayoutText string
+
 	// Character input (EventTypeChar)
 	Char rune
 
@@ -1959,21 +1964,16 @@ func (w *x11Window) dispatchScrollEvent(ev gpucontext.ScrollEvent) {
 }
 
 // dispatchKeyEvent pushes a keyboard event to the event queue.
-func (w *x11Window) dispatchKeyEvent(key gpucontext.Key, mods gpucontext.Modifiers, pressed bool) {
+func (w *x11Window) dispatchKeyEvent(key gpucontext.Key, mods gpucontext.Modifiers, pressed bool, layoutText string) {
 	evType := EventTypeKeyDown
 	if !pressed {
 		evType = EventTypeKeyUp
 	}
-	w.queueEvent(PlatformEvent{Type: evType, Key: key, Mods: mods})
+	w.queueEvent(PlatformEvent{Type: evType, Key: key, Mods: mods, LayoutText: layoutText})
 }
 
 // handleKeyEvent processes a key press or release event.
 // X11 keycodes = evdev keycodes + 8.
-//
-// Text input uses xkbcommon when available (handles AltGr/Level3 correctly).
-// Falls back to manual KeycodeToKeysymGroup (no AltGr support) if xkbcommon is unavailable.
-// With xkbcommon, a dead key or the Compose key types nothing, and the key
-// completing its sequence types the sequence's text.
 func (p *Platform) handleKeyEvent(w *x11Window, keycode uint8, state uint16, pressed bool) {
 	mods := extractModifiers(state)
 
@@ -1981,17 +1981,8 @@ func (p *Platform) handleKeyEvent(w *x11Window, keycode uint8, state uint16, pre
 	w.modifiers = mods
 	w.eventMu.Unlock()
 
-	// X11 keycodes are evdev keycodes offset by 8. A key without a Key
-	// value (ABNT2 /?, some vendor keys) still types its text and still
-	// feeds Compose; it only has no KeyDown/KeyUp of its own.
-	if key := x11KeycodeToKey(keycode); key != gpucontext.KeyUnknown {
-		w.dispatchKeyEvent(key, mods, pressed)
-	}
 	// ISO_Level3_Shift (AltGr) sets Mod5 on standard XKB layouts.
 	level3 := state&x11ModMod5 != 0
-
-	// Evdev keycode for xkbcommon: X11 keycode - 8
-	evdevKey := uint32(keycode) - 8
 
 	// Text input uses the connected server's mapping for remote/compatibility
 	// servers, otherwise xkbcommon with the server mapping as fallback.
@@ -2002,50 +1993,83 @@ func (p *Platform) handleKeyEvent(w *x11Window, keycode uint8, state uint16, pre
 	preferServerKeymap := p.preferServerKeymap
 	p.mu.Unlock()
 
+	// X11 keycodes are evdev keycodes offset by 8. A key without a Key
+	// value (ABNT2 /?, some vendor keys) still types its text and still
+	// feeds Compose; it only has no KeyDown/KeyUp of its own.
+	if key := x11KeycodeToKey(keycode); key != gpucontext.KeyUnknown {
+		layoutText := ""
+		if pressed {
+			layoutText = layoutTextForKey(keycode, mods, level3, group, xkbState, keymap, preferServerKeymap)
+		}
+		w.dispatchKeyEvent(key, mods, pressed, layoutText)
+	}
+
 	if pressed {
-		// Dead keys and the Compose key: the key goes through xkbcommon's
-		// compose table first, with the keysym of the mapping its text comes from.
-		var keysym Keysym
-		if preferServerKeymap && keymap != nil {
-			keysym = keymap.KeycodeToKeysymGroup(keycode, mods&gpucontext.ModShift != 0, mods&gpucontext.ModCapsLock != 0, group)
-		}
-		if keysym == 0 || keysym == KeysymVoidSymbol {
-			keysym = Keysym(xkbState.KeyGetOneSym(evdevKey))
-		}
-		if dispatchComposedText(w, xkbState, keysym) {
-			return
-		}
+		typeKeyText(w, xkbState, keymap, keycode, mods, group, level3, preferServerKeymap)
+	}
+}
 
-		dispatched := false
+// typeKeyText queues the text a key press types, if any.
+//
+// Text input uses xkbcommon when available (handles AltGr/Level3 correctly).
+// Falls back to manual KeycodeToKeysymGroup (no AltGr support) if xkbcommon is unavailable.
+// With xkbcommon, a dead key or the Compose key types nothing, and the key
+// completing its sequence types the sequence's text.
+func typeKeyText(
+	w *x11Window,
+	xkbState *xkbcommon.Handle,
+	keymap *KeyboardMapping,
+	keycode uint8,
+	mods gpucontext.Modifiers,
+	group int,
+	level3 bool,
+	preferServerKeymap bool,
+) {
+	// Evdev keycode for xkbcommon: X11 keycode - 8
+	evdevKey := uint32(keycode) - 8
 
-		// Remote and compatibility X servers own the effective keymap. Consulting
-		// their wire-protocol mapping first avoids translating with an unrelated
-		// client-host layout.
-		if preferServerKeymap {
-			dispatched = dispatchServerKeymapText(w, keymap, keycode, mods, group, level3)
-		}
+	// Dead keys and the Compose key: the key goes through xkbcommon's
+	// compose table first, with the keysym of the mapping its text comes from.
+	var keysym Keysym
+	if preferServerKeymap && keymap != nil {
+		keysym = keymap.KeycodeToKeysymGroup(keycode, mods&gpucontext.ModShift != 0, mods&gpucontext.ModCapsLock != 0, group)
+	}
+	if keysym == 0 || keysym == KeysymVoidSymbol {
+		keysym = Keysym(xkbState.KeyGetOneSym(evdevKey))
+	}
+	if dispatchComposedText(w, xkbState, keysym) {
+		return
+	}
 
-		// Primary: xkbcommon (handles AltGr/Level3 and all layouts correctly).
-		// State is synced via UpdateMask from XkbStateNotify events (winit pattern).
-		// Do NOT call UpdateKey here — winit never does on X11.
-		if !dispatched && xkbState != nil && xkbState.Ready() {
-			s := xkbState.KeyGetUtf8(evdevKey)
-			if s != "" {
-				for _, r := range s {
-					if IsTextRune(r) {
-						w.queueEvent(PlatformEvent{Type: EventTypeChar, Char: r})
-						dispatched = true
-					}
+	dispatched := false
+
+	// Remote and compatibility X servers own the effective keymap. Consulting
+	// their wire-protocol mapping first avoids translating with an unrelated
+	// client-host layout.
+	if preferServerKeymap {
+		dispatched = dispatchServerKeymapText(w, keymap, keycode, mods, group, level3)
+	}
+
+	// Primary: xkbcommon (handles AltGr/Level3 and all layouts correctly).
+	// State is synced via UpdateMask from XkbStateNotify events (winit pattern).
+	// Do NOT call UpdateKey here — winit never does on X11.
+	if !dispatched && xkbState != nil && xkbState.Ready() {
+		s := xkbState.KeyGetUtf8(evdevKey)
+		if s != "" {
+			for _, r := range s {
+				if IsTextRune(r) {
+					w.queueEvent(PlatformEvent{Type: EventTypeChar, Char: r})
+					dispatched = true
 				}
 			}
 		}
+	}
 
-		// Fallback: manual lookup with group-aware keysym resolution.
-		// Covers cases where xkb_keymap_new_from_names(NULL) doesn't include
-		// the user's configured layouts (e.g., Russian via desktop settings).
-		if !dispatched {
-			dispatchServerKeymapText(w, keymap, keycode, mods, group, level3)
-		}
+	// Fallback: manual lookup with group-aware keysym resolution.
+	// Covers cases where xkb_keymap_new_from_names(NULL) doesn't include
+	// the user's configured layouts (e.g., Russian via desktop settings).
+	if !dispatched {
+		dispatchServerKeymapText(w, keymap, keycode, mods, group, level3)
 	}
 }
 
@@ -2080,6 +2104,42 @@ func (p *Platform) noteEventTime(event Event) {
 // are not.
 func IsTextRune(r rune) bool {
 	return r >= 0x20 && (r < 0x7f || r >= 0xa0)
+}
+
+// layoutTextForKey answers LayoutText for a pressed key: the text the active
+// layout prints with Shift, Caps Lock and level 3 (AltGr) applied and Ctrl,
+// Alt and Meta not applied. The xkb state answers its untransformed layout
+// keysyms (KeyGetLayoutText): xkb_state_key_get_utf8 applies the Control
+// keysym transformation (Ctrl+A becomes 0x01), which a shortcut description
+// must not. A dead key with spacing text answers it through its keysym;
+// control text the layout assigns (Return "\r", Tab "\t", Escape "\x1b") is
+// kept. The core-keymap fallback has no level-3 columns, so an AltGr press
+// there answers "" rather than base or shifted text known to be wrong.
+func layoutTextForKey(keycode uint8, mods gpucontext.Modifiers, altGr bool, group int, xkbState *xkbcommon.Handle, keymap *KeyboardMapping, preferServerKeymap bool) string {
+	evdevKey := uint32(keycode) - 8
+	if preferServerKeymap && keymap != nil {
+		if altGr {
+			return ""
+		}
+		sym := keymap.KeycodeToKeysymGroup(keycode, mods&gpucontext.ModShift != 0, mods&gpucontext.ModCapsLock != 0, group)
+		return LayoutTextFromKeysym(sym)
+	}
+	if xkbState != nil && xkbState.Ready() {
+		if s := xkbState.KeyGetLayoutText(evdevKey); s != "" {
+			return s
+		}
+		if sym := Keysym(xkbState.KeyGetOneSym(evdevKey)); sym != 0 {
+			return LayoutTextFromKeysym(sym)
+		}
+	}
+	if keymap != nil {
+		if altGr {
+			return ""
+		}
+		sym := keymap.KeycodeToKeysymGroup(keycode, mods&gpucontext.ModShift != 0, mods&gpucontext.ModCapsLock != 0, group)
+		return LayoutTextFromKeysym(sym)
+	}
+	return ""
 }
 
 // dispatchComposedText feeds a pressed key's keysym to xkbcommon's compose

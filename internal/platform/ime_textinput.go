@@ -296,9 +296,9 @@ func (t *textInputV3) TextInputDone(_ uint32) {
 		if t.composing {
 			t.endComposition(EventIMECanceled, "")
 		}
-		t.emit(Event{Type: EventIMEDeleteSurrounding, IME: &IMEEvent{Delete: gpucontext.IMEDeleteSurroundingEvent{
+		t.emit(Event{Type: EventIMEDeleteSurrounding, Payload: &EventPayload{IME: &IMEEvent{Delete: gpucontext.IMEDeleteSurroundingEvent{
 			Before: clampInt(p.before), After: clampInt(p.after),
-		}}})
+		}}}})
 	}
 	if p.commit != "" {
 		t.startComposition()
@@ -317,7 +317,7 @@ func (t *textInputV3) TextInputDone(_ uint32) {
 	}
 	t.startComposition()
 	t.preedit = state
-	t.emit(Event{Type: EventIMECompositionUpdate, IME: &IMEEvent{State: state}})
+	t.emit(Event{Type: EventIMECompositionUpdate, Payload: &EventPayload{IME: &IMEEvent{State: state}}})
 }
 
 func (t *textInputV3) startComposition() {
@@ -333,7 +333,7 @@ func (t *textInputV3) endComposition(kind EventType, committed string) {
 	t.composing = false
 	t.preedit = gpucontext.IMEState{}
 	if kind == EventIMECompositionEnd {
-		t.emit(Event{Type: kind, IME: &IMEEvent{Committed: committed}})
+		t.emit(Event{Type: kind, Payload: &EventPayload{IME: &IMEEvent{Committed: committed}}})
 		return
 	}
 	t.emit(Event{Type: kind})

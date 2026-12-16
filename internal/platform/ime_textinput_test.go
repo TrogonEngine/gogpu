@@ -68,12 +68,12 @@ func (h *textInputHarness) record(e Event) {
 	}
 	switch e.Type {
 	case EventIMECompositionUpdate:
-		st := e.IME.State
+		st := e.Payload.IME.State
 		s += fmt.Sprintf(" %q %d-%d sel %d-%d", st.CompositionText, st.Cursor.Start, st.Cursor.End, st.Selection.Start, st.Selection.End)
 	case EventIMECompositionEnd:
-		s += fmt.Sprintf(" %q", e.IME.Committed)
+		s += fmt.Sprintf(" %q", e.Payload.IME.Committed)
 	case EventIMEDeleteSurrounding:
-		s += fmt.Sprintf(" %d %d", e.IME.Delete.Before, e.IME.Delete.After)
+		s += fmt.Sprintf(" %d %d", e.Payload.IME.Delete.Before, e.Payload.IME.Delete.After)
 	}
 	h.events = append(h.events, s)
 }
