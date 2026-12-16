@@ -6,11 +6,13 @@ Desktop windows, input and frame presentation for Trogon, in Go without cgo. [gp
 
 ## Install
 
+**Requirements:** Go 1.27 or newer
+
 ```sh
 go get github.com/trogonengine/platform@main
 ```
 
-The package name is `gogpu`. Needs Go 1.27 or later. Use `@main`: the older tags come from upstream and carry its module path.
+The package name is `gogpu`. Use `@main`: the older tags come from upstream and carry its module path.
 
 ## Open a window
 

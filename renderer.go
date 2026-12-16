@@ -7,6 +7,7 @@ import (
 	"image"
 	"math"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -348,6 +349,9 @@ type Renderer struct {
 	powerPreference  gputypes.PowerPreference
 	optionalFeatures gputypes.Features
 
+	// requiredFeatures are the optional device features Config asked for.
+	requiredFeatures gputypes.Features
+
 	// Primary RenderTarget — backward compatibility for single-window API.
 	// TODO(lifecycle-phase3): remove once all callers use per-window surfaces.
 	primary *RenderTarget
@@ -370,20 +374,12 @@ type Renderer struct {
 	frameStats         frameStatsState
 }
 
-// newRenderer creates and initializes a new renderer.
-//
-// On failure it still returns the renderer, with everything but the instance
-// released: the caller releases the instance (ReleaseInstance) after closing
-// the platform display, as at shutdown.
-func newRenderer(platWin platform.PlatformWindow, cfg *Config) (r *Renderer, err error) {
-	defer func() {
-		if err != nil {
-			r.Destroy()
-		}
-	}()
-	r = &Renderer{
+// newRenderer returns a partial renderer on error for ordered teardown by the caller.
+func newRenderer(platWin platform.PlatformWindow, cfg *Config) (*Renderer, error) {
+	r := &Renderer{
 		powerPreference:  cfg.PowerPreference,
 		optionalFeatures: cfg.OptionalFeatures,
+		requiredFeatures: cfg.RequiredFeatures,
 	}
 	r.primary = &RenderTarget{
 		renderer:    r,
@@ -505,7 +501,7 @@ func (r *Renderer) initInstance(graphicsAPI types.GraphicsAPI) error {
 // Keep the default request when no optional features apply. In particular,
 // browser backends distinguish an omitted descriptor from an explicit one.
 func (r *Renderer) deviceDescriptor(supported gputypes.Features) *wgpu.DeviceDescriptor {
-	features := r.optionalFeatures & supported
+	features := r.requiredFeatures | (r.optionalFeatures & supported)
 	if features == 0 {
 		return nil
 	}
@@ -532,9 +528,33 @@ func (r *Renderer) initAdapterDevice(surfaceHint *wgpu.Surface) error {
 
 	r.device, err = r.adapter.RequestDevice(r.deviceDescriptor(r.adapter.Features()))
 	if err != nil {
-		return fmt.Errorf("%w: request device: %w", ErrNoGPU, err)
+		supported := r.adapter.Features()
+		return fmt.Errorf("%w: request device with features %s (adapter lacks %s; supports %s): %w", ErrNoGPU,
+			featureNames(r.requiredFeatures), featureNames(r.requiredFeatures&^supported), featureNames(supported), err)
 	}
 	return nil
+}
+
+// featureNames names the features of set, as "IndirectFirstInstance,
+// ShaderF16", or "none" when it is empty. A bit gputypes has no name for is
+// written in hexadecimal.
+func featureNames(set gputypes.Features) string {
+	if set.IsEmpty() {
+		return "none"
+	}
+	var names []string
+	for bit := 0; bit < 64; bit++ {
+		feature := gputypes.Feature(1) << bit
+		if !set.Contains(feature) {
+			continue
+		}
+		if name := feature.String(); name != "Unknown" {
+			names = append(names, name)
+		} else {
+			names = append(names, fmt.Sprintf("%#x", uint64(feature)))
+		}
+	}
+	return strings.Join(names, ", ")
 }
 
 // createSurface creates the wgpu Surface from the window handles.
@@ -2599,6 +2619,13 @@ func (r *Renderer) readbackTexture(src *wgpu.Texture, width, height int, label s
 // Call this before destroying user-created GPU resources to prevent
 // Vulkan validation errors about resources still in use by command buffers.
 func (r *Renderer) WaitForGPU() {
+	// Only the device-less renderer that tests inject through newRendererFn
+	// gets here without a device: shutdown runs only after a renderer was
+	// created successfully. The guard keeps shutdown as safe without a device
+	// as Destroy already is.
+	if r.device == nil {
+		return
+	}
 	r.tracker.waitAll(r.device)
 }
 

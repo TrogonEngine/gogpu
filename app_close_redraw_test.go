@@ -22,7 +22,6 @@ func TestApp_RunMainLoop_IgnoresPlatformShouldClose(t *testing.T) {
 		renderLoop:    &mockRenderLoop{},
 		platWindow:    &closeRequestedWindow{},
 		windowManager: newWindowManager(),
-		animations:    &AnimationController{},
 		inputState:    input.New(),
 		config:        Config{ContinuousRender: true},
 		lastFrame:     time.Now(),
@@ -54,7 +53,6 @@ func TestApp_RunFrame_KeepsRedrawRequestedWhileGated(t *testing.T) {
 		renderLoop:    &mockRenderLoop{},
 		platWindow:    win,
 		windowManager: newWindowManager(),
-		animations:    &AnimationController{},
 		lastFrame:     time.Now(),
 	}
 	app.running.Store(true)
