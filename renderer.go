@@ -7,6 +7,7 @@ import (
 	"image"
 	"math"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -406,12 +407,30 @@ func newRenderer(platWin platform.PlatformWindow, cfg *Config) (*Renderer, error
 		return r, err
 	}
 
+	// All windows share pipelines. Select once before the first configure,
+	// even when a zero-sized canvas postpones surface configuration.
+	if runtime.GOOS == "js" && cfg.PreferCanvasFormat {
+		r.selectCanvasFormat(r.adapter.GetSurfaceCapabilities(r.primary.surface))
+	}
+
 	// Phase 4: Configure surface dimensions.
 	if err := r.configureSurface(r.primary); err != nil {
 		return r, err
 	}
 
 	return r, nil
+}
+
+// The browser adapter lists navigator.gpu.getPreferredCanvasFormat first.
+// Retain the original format for missing or unexpected capabilities.
+func (r *Renderer) selectCanvasFormat(caps *wgpu.SurfaceCapabilities) {
+	if caps == nil || len(caps.Formats) == 0 {
+		return
+	}
+	switch f := caps.Formats[0]; f {
+	case gputypes.TextureFormatBGRA8Unorm, gputypes.TextureFormatRGBA8Unorm:
+		r.surfaceFormat, r.primary.format = f, f
+	}
 }
 
 // NewHeadlessRenderer creates a renderer that does not require a native window
