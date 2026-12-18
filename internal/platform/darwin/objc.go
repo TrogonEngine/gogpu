@@ -8,8 +8,8 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/go-webgpu/goffi/ffi"
-	"github.com/go-webgpu/goffi/types"
+	"github.com/trogonengine/goffi/ffi"
+	"github.com/trogonengine/goffi/types"
 )
 
 // Errors returned by Objective-C runtime operations.
@@ -384,6 +384,42 @@ func (id ID) Send(sel SEL) ID {
 
 	ret := ID(result)
 	return ret
+}
+
+// SendPointer sends a message whose result is a pointer and returns it. Use it
+// for selectors like -[NSString UTF8String]: the FFI call writes the pointer
+// straight into an unsafe.Pointer, so the address never travels as a uintptr.
+func (id ID) SendPointer(sel SEL) unsafe.Pointer {
+	if id == 0 || sel == 0 {
+		return nil
+	}
+	if err := initRuntime(); err != nil {
+		return nil
+	}
+	initSelectors()
+
+	var result unsafe.Pointer
+	argBox := &struct {
+		self uintptr
+		cmd  uintptr
+	}{
+		self: uintptr(id),
+		cmd:  uintptr(sel),
+	}
+
+	err := objcCallLocked(
+		objcRT.cifVoidPtr,
+		objcRT.objcMsgSend,
+		unsafe.Pointer(&result),
+		[]unsafe.Pointer{
+			unsafe.Pointer(&argBox.self),
+			unsafe.Pointer(&argBox.cmd),
+		},
+	)
+	if err != nil {
+		return nil
+	}
+	return result
 }
 
 func objcCallLocked(cif *types.CallInterface, fn unsafe.Pointer, rvalue unsafe.Pointer, avalue []unsafe.Pointer) error {
@@ -804,6 +840,76 @@ func (id ID) SendRectPtr(sel SEL, rect NSRect, arg uintptr) ID {
 		unsafe.Pointer(&argBox.sel),
 		unsafe.Pointer(&argBox.rect),
 		unsafe.Pointer(&argBox.arg),
+	}
+
+	var result uintptr
+	_, err = ffi.CallFunction(
+		cif,
+		objcRT.objcMsgSend,
+		unsafe.Pointer(&result),
+		argPtrs,
+	)
+	if err != nil {
+		return 0
+	}
+
+	return ID(result)
+}
+
+// SendRectUintPtrPtr sends a message with an NSRect, an NSUInteger and two
+// pointer arguments. Used for -[NSTrackingArea initWithRect:options:owner:userInfo:].
+func (id ID) SendRectUintPtrPtr(sel SEL, rect NSRect, arg0 uint64, arg1, arg2 uintptr) ID {
+	if id == 0 || sel == 0 {
+		return 0
+	}
+
+	if err := initRuntime(); err != nil {
+		return 0
+	}
+
+	argTypes := []*types.TypeDescriptor{
+		types.PointerTypeDescriptor, // self
+		types.PointerTypeDescriptor, // _cmd
+		nsRectType,                  // rect
+		types.UInt64TypeDescriptor,  // arg0
+		types.PointerTypeDescriptor, // arg1
+		types.PointerTypeDescriptor, // arg2
+	}
+
+	cif := &types.CallInterface{}
+	err := ffi.PrepareCallInterface(
+		cif,
+		types.DefaultCall,
+		types.PointerTypeDescriptor,
+		argTypes,
+	)
+	if err != nil {
+		return 0
+	}
+
+	argBox := &struct {
+		self uintptr
+		sel  uintptr
+		rect NSRect
+		arg0 uint64
+		arg1 uintptr
+		arg2 uintptr
+	}{
+		self: uintptr(id),
+		sel:  uintptr(sel),
+		rect: rect,
+		arg0: arg0,
+		arg1: arg1,
+		arg2: arg2,
+	}
+
+	argPtrs := []unsafe.Pointer{
+		unsafe.Pointer(&argBox.self),
+		unsafe.Pointer(&argBox.sel),
+		unsafe.Pointer(&argBox.rect),
+		unsafe.Pointer(&argBox.arg0),
+		unsafe.Pointer(&argBox.arg1),
+		unsafe.Pointer(&argBox.arg2),
 	}
 
 	var result uintptr

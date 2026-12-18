@@ -23,25 +23,26 @@ func TestDragDataObjectReferenceCounting(t *testing.T) {
 	runtime.GC()
 	runtime.GC()
 
-	var out uintptr
-	if hr := dataObjQueryInterface(this, uintptr(unsafe.Pointer(&iidIDataObject)), uintptr(unsafe.Pointer(&out))); hr != 0 || out != this {
-		t.Fatalf("QueryInterface(IDataObject) = %#x, %#x", hr, out)
+	out := outsideGoHeap[uintptr](t)
+	enum := outsideGoHeap[uintptr](t)
+	fetched := outsideGoHeap[uint32](t)
+	fe := outsideGoHeap[formatETC](t)
+
+	if hr := dataObjQueryInterface(this, uintptr(unsafe.Pointer(&iidIDataObject)), uintptr(unsafe.Pointer(out))); hr != 0 || *out != this {
+		t.Fatalf("QueryInterface(IDataObject) = %#x, %#x", hr, *out)
 	}
 	if n := dataObjRelease(this); n != 1 {
 		t.Fatalf("Release after QueryInterface = %d, want 1", n)
 	}
 
-	var enum uintptr
-	if hr := dataObjEnumFormatEtc(this, 1, uintptr(unsafe.Pointer(&enum))); hr != 0 || enum == 0 {
-		t.Fatalf("EnumFormatEtc = %#x, %#x", hr, enum)
+	if hr := dataObjEnumFormatEtc(this, 1, uintptr(unsafe.Pointer(enum))); hr != 0 || *enum == 0 {
+		t.Fatalf("EnumFormatEtc = %#x, %#x", hr, *enum)
 	}
 	runtime.GC()
-	var fe formatETC
-	var fetched uint32
-	if hr := enumFmtNext(enum, 1, uintptr(unsafe.Pointer(&fe)), uintptr(unsafe.Pointer(&fetched))); hr != 0 || fetched != 1 || fe.cfFormat != cfHDROP {
-		t.Fatalf("Next = %#x, fetched %d, format %d", hr, fetched, fe.cfFormat)
+	if hr := enumFmtNext(*enum, 1, uintptr(unsafe.Pointer(fe)), uintptr(unsafe.Pointer(fetched))); hr != 0 || *fetched != 1 || fe.cfFormat != cfHDROP {
+		t.Fatalf("Next = %#x, fetched %d, format %d", hr, *fetched, fe.cfFormat)
 	}
-	if n := enumFmtRelease(enum); n != 0 {
+	if n := enumFmtRelease(*enum); n != 0 {
 		t.Fatalf("enumerator Release = %d, want 0", n)
 	}
 

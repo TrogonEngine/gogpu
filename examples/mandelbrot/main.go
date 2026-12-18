@@ -13,13 +13,13 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/gogpu/gg"
-	_ "github.com/gogpu/gg/gpu" // enable GPU-bound rendering and rasterized tiles
-	"github.com/gogpu/gg/integration/ggcanvas"
-	"github.com/gogpu/gg/text"
-	"github.com/gogpu/gogpu" // https://pkg.go.dev/github.com/gogpu/gogpu#readme-ecosystem
 	"github.com/gogpu/gpucontext"
-	"github.com/gogpu/wgpu"
+	gg "github.com/trogonengine/canvas"
+	_ "github.com/trogonengine/canvas/gpu" // enable GPU-bound rendering and rasterized tiles
+	"github.com/trogonengine/canvas/integration/ggcanvas"
+	"github.com/trogonengine/canvas/text"
+	wgpu "github.com/trogonengine/gpu"
+	gogpu "github.com/trogonengine/platform" // https://pkg.go.dev/github.com/gogpu/gogpu#readme-ecosystem
 )
 
 //go:embed mandelbrot.wgsl
@@ -109,15 +109,15 @@ func main() {
 		cc.addPointsMenu(app, &currentRenderer, &animToken, coords.name)
 	})
 
-	app.EventSource().OnKeyPress(func(key gpucontext.Key, mods gpucontext.Modifiers) {
-		if key == gpucontext.KeySpace {
+	app.EventSource().OnKeyPress(func(ev gpucontext.KeyEvent) {
+		if ev.Key == gpucontext.KeySpace {
 			toggleAnimation(app, &animToken)
 		}
-		if key == gpucontext.KeyQ && mods.HasSuper() { // ⌘+q
+		if ev.Key == gpucontext.KeyQ && ev.Mods.HasSuper() { // ⌘+q
 			currentRenderer.Load().(*renderer).release()
 			app.Quit()
 		}
-		if key == gpucontext.KeyW && mods.HasSuper() { // ⌘+w
+		if ev.Key == gpucontext.KeyW && ev.Mods.HasSuper() { // ⌘+w
 			if animToken.Load() != nil { // reduce GPU load by suspending animation while the primary window is hidden
 				animToken.Swap(nil)
 			}

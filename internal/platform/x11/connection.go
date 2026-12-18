@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"net"
 	"os"
 	"strconv"
@@ -109,6 +108,10 @@ type Connection struct {
 
 	// Event queue
 	eventQ *eventQueue
+
+	// detectableRepeat is set when the server leaves out the release before
+	// each auto-repeat press. Otherwise the reader drops it.
+	detectableRepeat atomic.Bool
 }
 
 // Connect establishes a connection to the X server using the DISPLAY environment variable.
@@ -444,7 +447,7 @@ func (c *Connection) readerLoop() {
 	var demuxedEvents, demuxedReplies, demuxedErrors uint64
 
 	defer func() {
-		slog.Debug("x11: connection reader loop exited",
+		logger().Debug("x11: connection reader loop exited",
 			"events", demuxedEvents,
 			"replies", demuxedReplies,
 			"errors", demuxedErrors)
@@ -463,7 +466,7 @@ func (c *Connection) readerLoop() {
 			demuxedErrors++
 			seq := c.seqFromHeader(buf)
 			if !c.dispatchReply(seq, buf) {
-				slog.Warn("x11: asynchronous error", "err", c.parseError(buf))
+				logger().Warn("x11: asynchronous error", "err", c.parseError(buf))
 			}
 
 		case responseType == 1: // Reply (type 1)
@@ -486,6 +489,9 @@ func (c *Connection) readerLoop() {
 		default:
 			// Event
 			event, err := c.parseEvent(buf)
+			if release, ok := event.(*KeyReleaseEvent); ok && c.repeats(release) {
+				continue
+			}
 			if err == nil && event != nil {
 				demuxedEvents++
 				c.eventQ.push(event)
@@ -494,7 +500,7 @@ func (c *Connection) readerLoop() {
 
 		total := demuxedEvents + demuxedReplies + demuxedErrors
 		if total%1000 == 0 {
-			slog.Debug("x11: connection demux stats", "events", demuxedEvents, "replies", demuxedReplies, "errors", demuxedErrors)
+			logger().Debug("x11: connection demux stats", "events", demuxedEvents, "replies", demuxedReplies, "errors", demuxedErrors)
 		}
 	}
 }

@@ -113,6 +113,23 @@ func TestMatchesAuthEntry(t *testing.T) {
 			want:       false,
 		},
 		{
+			// mutter writes the cookie of its Xwayland this way.
+			name:       "entry without a display number matches any display",
+			entry:      AuthEntry{Family: FamilyLocal, Address: []byte("testhost"), Number: ""},
+			family:     FamilyLocal,
+			address:    []byte("testhost"),
+			displayNum: "2",
+			want:       true,
+		},
+		{
+			name:       "entry without a display number is still for its host",
+			entry:      AuthEntry{Family: FamilyLocal, Address: []byte("otherhost.invalid"), Number: ""},
+			family:     FamilyLocal,
+			address:    []byte("testhost"),
+			displayNum: "2",
+			want:       false,
+		},
+		{
 			name:       "wildcard matches any local",
 			entry:      AuthEntry{Family: FamilyWild, Address: nil, Number: "0"},
 			family:     FamilyLocal,

@@ -4,6 +4,7 @@ package platform
 
 import (
 	"context"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -69,20 +70,14 @@ func detectHighContrast() bool {
 	return false
 }
 
-// detectFontScale returns the font scale multiplier from environment variables.
-// Checks GDK_SCALE, QT_SCALE_FACTOR, and GDK_DPI_SCALE in order.
-func detectFontScale() float32 {
-	// GDK_DPI_SCALE is specifically for font scaling in GTK apps
-	if s := os.Getenv("GDK_DPI_SCALE"); s != "" {
-		if v, err := strconv.ParseFloat(s, 32); err == nil && v > 0 {
-			return float32(v)
-		}
+// envFontScale returns the text size in GDK_DPI_SCALE, which is what GTK
+// programs go by as well. It comes before the setting of the desktop.
+func envFontScale() (scale float32, ok bool) {
+	v, err := strconv.ParseFloat(os.Getenv("GDK_DPI_SCALE"), 32)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 1, false
 	}
-
-	// GNOME text-scaling-factor is typically exposed through dconf,
-	// but reading dconf requires D-Bus. Fall back to 1.0 for now.
-
-	return 1.0
+	return float32(v), true
 }
 
 // detectReduceMotion checks if the user prefers reduced animations.

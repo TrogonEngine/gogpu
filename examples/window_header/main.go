@@ -33,8 +33,8 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/gogpu/gogpu"
 	"github.com/gogpu/gpucontext"
+	gogpu "github.com/trogonengine/platform"
 )
 
 func main() {
@@ -65,8 +65,8 @@ func main() {
 	}
 	titleIdx := 0
 
-	app.EventSource().OnKeyPress(func(key gpucontext.Key, _ gpucontext.Modifiers) {
-		switch key {
+	app.EventSource().OnKeyPress(func(ev gpucontext.KeyEvent) {
+		switch ev.Key {
 		case gpucontext.KeyL:
 			app.SetHeaderAlignment(gogpu.HeaderAlignLeft)
 			fmt.Println("Primary window → HeaderAlignLeft")

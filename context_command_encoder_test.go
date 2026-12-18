@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	"github.com/gogpu/gputypes"
-	"github.com/gogpu/wgpu"
-	"github.com/gogpu/wgpu/wgputest"
+	wgpu "github.com/trogonengine/gpu"
+	"github.com/trogonengine/gpu/wgputest"
 )
 
 type testContextHelper interface {
@@ -557,7 +557,9 @@ func TestSubmitFrameEncoderDropsFinishFailure(t *testing.T) {
 	}
 	encoder.CopyBufferToBuffer(nil, 0, nil, 0, 1)
 
-	target.submitFrameEncoder(target.renderer)
+	if err := target.submitFrameEncoder(target.renderer); err == nil {
+		t.Fatal("submitFrameEncoder reported success for a failed Finish")
+	}
 	if target.frameEncoder != nil {
 		t.Fatal("failed frame encoder was retained")
 	}
@@ -581,5 +583,70 @@ func TestEndFrameDiscardsEncoderAfterPixelPresent(t *testing.T) {
 	}
 	if got := rec.Counts().Submits; got != 0 {
 		t.Fatalf("pixel-presented frame submissions = %d, want 0", got)
+	}
+}
+
+func TestSubmitFrameEncoderReportsUniformWriteFailure(t *testing.T) {
+	ctx, target, rec := newSharedEncoderTestContextWithOptions(t, wgputest.WithFaults(wgputest.Faults{
+		WriteBuffer: errors.New("injected uniform write failure"),
+	}))
+	target.renderer.surfaceFormat = gputypes.TextureFormatBGRA8Unorm
+	target.format = gputypes.TextureFormatBGRA8Unorm
+	target.width = 1
+	target.height = 1
+
+	tex, err := target.renderer.NewTextureFromRGBA(1, 1, []byte{255, 0, 0, 255})
+	if err != nil {
+		t.Fatalf("NewTextureFromRGBA: %v", err)
+	}
+	t.Cleanup(tex.Destroy)
+	if err := ctx.DrawTextureEx(tex, DrawTextureOptions{Width: 1, Height: 1, Alpha: 1}); err != nil {
+		t.Fatalf("DrawTextureEx: %v", err)
+	}
+
+	if err := target.submitFrameEncoder(target.renderer); err == nil {
+		t.Fatal("submitFrameEncoder reported success for a failed uniform write")
+	}
+	if got := rec.Counts().Submits; got != 0 {
+		t.Fatalf("failed frame submissions = %d, want 0", got)
+	}
+}
+
+// An external renderer records into SurfaceView with its own encoder and
+// submits it right away. A clear requested before must reach the queue
+// first; deferred to EndFrame it would wipe the external work.
+func TestContextSurfaceViewFlushesPendingClear(t *testing.T) {
+	ctx, target, rec := newSharedEncoderTestContext(t)
+	target.clear(0.1, 0.2, 0.3, 1)
+
+	if view := ctx.SurfaceView(); view == nil {
+		t.Fatal("SurfaceView returned nil")
+	}
+	if target.hasPendingClear {
+		t.Fatal("pending clear survived SurfaceView")
+	}
+	if got := rec.Counts().Submits; got != 1 {
+		t.Fatalf("submissions after SurfaceView = %d, want 1 (the clear)", got)
+	}
+}
+
+// Work already recorded in the shared frame encoder, the clear included,
+// must be submitted before the external work too.
+func TestContextSurfaceViewSubmitsSharedEncoderWork(t *testing.T) {
+	ctx, target, rec := newSharedEncoderTestContext(t)
+	if ctx.CommandEncoder() == nil {
+		t.Fatal("CommandEncoder returned nil")
+	}
+	target.clear(0.1, 0.2, 0.3, 1)
+
+	if view := ctx.SurfaceView(); view == nil {
+		t.Fatal("SurfaceView returned nil")
+	}
+	if target.hasPendingClear || target.frameEncoder != nil {
+		t.Fatalf("pending clear = %v, frame encoder kept = %v; want both gone",
+			target.hasPendingClear, target.frameEncoder != nil)
+	}
+	if got := rec.Counts().Submits; got != 1 {
+		t.Fatalf("submissions after SurfaceView = %d, want 1", got)
 	}
 }

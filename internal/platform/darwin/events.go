@@ -2,6 +2,8 @@
 
 package darwin
 
+import "unsafe"
+
 // EventHandler is called for each NSEvent during event polling.
 // Return true to dispatch the event to the application, false to consume it.
 type EventHandler func(event ID, eventType NSEventType) bool
@@ -195,6 +197,15 @@ func GetCharacters(event ID) ID {
 	return event.Send(selectors.characters)
 }
 
+// GetModifierFlags returns the NSEvent modifier flags of an event.
+func GetModifierFlags(event ID) NSEventModifierFlags {
+	if event.IsNil() {
+		return 0
+	}
+	initSelectors()
+	return NSEventModifierFlags(event.GetUint64(selectors.modifierFlags))
+}
+
 // NSStringLength returns the length of an NSString.
 func NSStringLength(nsstr ID) uint64 {
 	if nsstr.IsNil() {
@@ -206,10 +217,10 @@ func NSStringLength(nsstr ID) uint64 {
 
 // NSStringUTF8Ptr returns a pointer to the UTF-8 bytes of an NSString.
 // The pointer is only valid until the NSString is released or the autorelease pool is drained.
-func NSStringUTF8Ptr(nsstr ID) uintptr {
+func NSStringUTF8Ptr(nsstr ID) unsafe.Pointer {
 	if nsstr.IsNil() {
-		return 0
+		return nil
 	}
 	initSelectors()
-	return uintptr(nsstr.Send(selectors.UTF8String))
+	return nsstr.SendPointer(selectors.UTF8String)
 }

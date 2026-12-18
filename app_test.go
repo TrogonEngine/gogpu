@@ -4,10 +4,10 @@ import (
 	"image"
 	"testing"
 
-	gpu_types "github.com/gogpu/gogpu/gpu/types"
-	"github.com/gogpu/gogpu/input"
-	"github.com/gogpu/gogpu/internal/platform"
 	"github.com/gogpu/gpucontext"
+	gpu_types "github.com/trogonengine/platform/gpu/types"
+	"github.com/trogonengine/platform/input"
+	"github.com/trogonengine/platform/internal/platform"
 )
 
 func TestNewApp(t *testing.T) {
@@ -156,7 +156,6 @@ func TestAppRequestRedrawWithInvalidator(t *testing.T) {
 
 func TestAppStartAnimation(t *testing.T) {
 	app := NewApp(DefaultConfig())
-	app.animations = &AnimationController{}
 	app.invalidator = newInvalidator(func() {})
 
 	token := app.StartAnimation()
@@ -583,7 +582,7 @@ func TestAppUpdateMouseStatePointerMove(t *testing.T) {
 
 type mockRenderLoop struct{}
 
-func (m *mockRenderLoop) RunOnRenderThreadVoid(fn func())              { fn() }
+func (m *mockRenderLoop) RunOnRenderThreadVoid(fn func()) error        { fn(); return nil }
 func (m *mockRenderLoop) Stop()                                        {}
 func (m *mockRenderLoop) RequestResize(w, h uint32)                    {}
 func (m *mockRenderLoop) ConsumePendingResize() (uint32, uint32, bool) { return 0, 0, false }
@@ -1065,9 +1064,6 @@ func TestAppOnFocusChaining(t *testing.T) {
 	if result != app {
 		t.Error("OnFocus should return the same App for chaining")
 	}
-	if app.eventSource == nil {
-		t.Error("OnFocus should initialize eventSource")
-	}
 }
 
 func TestAppHasFocus(t *testing.T) {
@@ -1084,16 +1080,16 @@ func TestAppHasFocus(t *testing.T) {
 }
 
 func TestAppOnFocusCallback(t *testing.T) {
-	app := NewApp(DefaultConfig())
+	app := newTestApp()
 
 	var got []bool
 	app.OnFocus(func(focused bool) {
 		got = append(got, focused)
 	})
 
-	app.eventSource.dispatchFocus(true)
-	app.eventSource.dispatchFocus(false)
-	app.eventSource.dispatchFocus(true)
+	for _, focused := range []bool{true, false, true} {
+		app.handleFocusEvent(&platform.Event{Type: platform.EventFocus, Focused: focused})
+	}
 
 	if len(got) != 3 {
 		t.Fatalf("expected 3 focus events, got %d", len(got))
@@ -1445,5 +1441,15 @@ func TestInitPlatform_PropagatesUseDirectComposition(t *testing.T) {
 				t.Errorf("UseDirectComposition = %v, want %v", capturing.got.UseDirectComposition, tt.want)
 			}
 		})
+	}
+}
+
+// Another text size of the system shows at once.
+func TestFontScaleChangeRedraws(t *testing.T) {
+	app := newTestApp()
+	app.invalidator = newInvalidator(func() {})
+	app.classifyEvent(&platform.Event{Type: platform.EventFontScaleChanged}, nil, nil)
+	if !app.invalidator.Consume() {
+		t.Error("nothing is drawn after the text size has changed")
 	}
 }

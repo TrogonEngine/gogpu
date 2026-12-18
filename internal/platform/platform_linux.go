@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
 	"os"
 	"strconv"
@@ -15,10 +14,10 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/gogpu/gogpu/internal/platform/eventqueue"
-	"github.com/gogpu/gogpu/internal/platform/wayland"
-	"github.com/gogpu/gogpu/internal/platform/x11"
 	"github.com/gogpu/gpucontext"
+	"github.com/trogonengine/platform/internal/platform/eventqueue"
+	"github.com/trogonengine/platform/internal/platform/wayland"
+	"github.com/trogonengine/platform/internal/platform/x11"
 )
 
 // xkbKeyHandler abstracts the keyboard layout handling provided by libxkbcommon.
@@ -26,6 +25,9 @@ import (
 type xkbKeyHandler interface {
 	Ready() bool
 	KeyGetComposedUtf8(keycode uint32) string
+	KeyGetUtf8(keycode uint32) string
+	KeyGetLayoutText(keycode uint32) string
+	KeyGetOneSym(keycode uint32) uint32
 	KeyRepeats(keycode uint32) bool
 	UpdateMask(modsDepressed, modsLatched, modsLocked, layoutDepressed, layoutLatched, layoutLocked uint32)
 	SetKeymapFromFD(fd int, size uint32) error
@@ -112,12 +114,11 @@ type waylandWindow struct {
 	// BUG-INPUT-006: Uses timerfd integrated into unix.Poll (GLFW/winit pattern).
 	// All repeat events generated on main thread. Zero goroutines, zero data races.
 	repeatMu     sync.Mutex
-	repeatKey    uint32               // evdev keycode of currently repeating key (0 = none)
-	repeatRate   int32                // keys per second (from compositor)
-	repeatDelay  int32                // milliseconds before first repeat (from compositor)
-	repeatFd     int                  // timerfd for key repeat (-1 = not created)
-	repeatGPUKey gpucontext.Key       // stored key for event generation
-	repeatMods   gpucontext.Modifiers // stored modifiers for event generation
+	repeatKey    uint32         // evdev keycode of currently repeating key (0 = none)
+	repeatRate   int32          // keys per second (from compositor)
+	repeatDelay  int32          // milliseconds before first repeat (from compositor)
+	repeatFd     int            // timerfd for key repeat (-1 = not created)
+	repeatGPUKey gpucontext.Key // stored key for event generation
 
 	callbackMu sync.RWMutex
 }
@@ -158,6 +159,8 @@ type waylandPlatform struct {
 	outputSubpixel    int32
 	hasOutputSubpixel bool
 
+	text *textScale // text size of the desktop, nil if the environment sets it
+
 	// Primary window for backward-compatible single-window API.
 	primary         *waylandWindow
 	primaryWindowID WindowID
@@ -196,6 +199,8 @@ type x11Platform struct {
 	// Secondary windows — each with its own independent X11 connection.
 	secondaries []*secondaryX11Conn
 	secondaryMu sync.RWMutex
+
+	text *textScale // text size of the desktop, nil if the environment sets it
 
 	// menu manages the D-Bus AppMenu server (com.canonical.dbusmenu).
 	// Nil-safe; all methods no-op when DBUS_SESSION_BUS_ADDRESS is absent.
@@ -246,6 +251,9 @@ func (p *x11Platform) Init() error {
 	p.wakeCh = make(chan struct{}, 1)
 	p.menu = newLinuxMenuState()
 	p.menu.attachMainLoop(p.WakeUp)
+	if _, ok := envFontScale(); !ok {
+		p.text = watchTextScale(p.WakeUp)
+	}
 	return nil
 }
 
@@ -256,6 +264,7 @@ func (p *x11Platform) CreateWindow(config Config) (PlatformWindow, error) {
 	}
 	x11Config := x11.Config{
 		Title:       config.Title,
+		AppID:       AppIDOrDefault(config.AppID),
 		Width:       config.Width,
 		Height:      config.Height,
 		Resizable:   config.Resizable,
@@ -334,7 +343,7 @@ func translateX11Event(event x11.PlatformEvent, inner *x11.Platform, windowID Wi
 	case x11.EventTypeFocus:
 		return Event{Type: EventFocus, Focused: event.Focused, WindowID: windowID}
 	case x11.EventTypeKeyDown:
-		return Event{Type: EventKeyDown, Key: event.Key, Mods: event.Mods, WindowID: windowID}
+		return Event{Type: EventKeyDown, Key: event.Key, Mods: event.Mods, Payload: keyEventPayload(event.LayoutText), WindowID: windowID}
 	case x11.EventTypeKeyUp:
 		return Event{Type: EventKeyUp, Key: event.Key, Mods: event.Mods, WindowID: windowID}
 	case x11.EventTypeChar:
@@ -375,6 +384,9 @@ func (p *x11Platform) PollEvents() Event {
 		p.menu.runPending()
 	}
 
+	if p.text.takeChange() {
+		return Event{Type: EventFontScaleChanged}
+	}
 	if e := translateX11Event(p.inner.PollEvents(), p.inner, p.primaryWindowID); e.Type != EventNone {
 		return e
 	}
@@ -500,13 +512,24 @@ func (p *x11Platform) ReduceMotion() bool { return detectReduceMotion() }
 // HighContrast returns true if high contrast mode is active.
 func (p *x11Platform) HighContrast() bool { return detectHighContrast() }
 
-// FontScale returns font size preference multiplier.
-func (p *x11Platform) FontScale() float32 { return detectFontScale() }
+// FontScale returns the text size of the desktop, without what the scale of
+// the display has of it already.
+func (p *x11Platform) FontScale() float32 {
+	if scale, ok := envFontScale(); ok {
+		return scale
+	}
+	xft := 0.
+	if p.inner != nil {
+		xft = p.inner.XftScale()
+	}
+	return float32(fontScaleX11(p.text.factor(), p.text.atStart(), xft))
+}
 
 func (p *x11Platform) SetAppName(name string) {}
 
 // Destroy closes all windows and releases resources.
 func (p *x11Platform) Destroy() {
+	p.text.close()
 	p.menu.close()
 	p.secondaryMu.Lock()
 	secs := p.secondaries
@@ -769,33 +792,58 @@ func (w *waylandPlatformWindow) SetMaxSize(width, height int) {
 
 // RequestSize resizes the window's content area. A floating window sets its
 // own size on Wayland; the compositor owns the size of a maximized,
-// fullscreen or tiled window, and can still override it later with an
-// xdg_toplevel.configure.
+// fullscreen or tiled window, which ignores the request, and can still
+// override it later with an xdg_toplevel.configure.
 func (w *waylandPlatformWindow) RequestSize(width, height int) {
-	wp := w.platform.primary
-	wp.eventMu.Lock()
-	isMax := wp.maximized
-	isFS := wp.fullscreen
-	if !isMax && !isFS {
-		wp.width = width
-		wp.height = height
-	}
-	wp.eventMu.Unlock()
-
-	// Compositor owns the size in maximized/fullscreen — skip.
-	if isMax || isFS {
-		return
-	}
-
+	libwl := w.libwayland()
+	tiled := libwl != nil && libwl.IsTiled()
 	// A floating window chooses its own size on Wayland: the next frame is
-	// drawn at the new size (wp.width/height above), and the window geometry
-	// changes with it, so the compositor learns the size. Setting only the
-	// buffer size left the geometry at the old size, and the compositor's
-	// next configure (on focus change or minimize) put the old size back
-	// (#608).
-	if libwl := w.libwayland(); libwl != nil {
-		libwl.RequestContentSize(width, height)
+	// drawn at the new size, and the window geometry changes with it, so the
+	// compositor learns the size. Setting only the buffer size left the
+	// geometry at the old size, and the compositor's next configure (on
+	// focus change or minimize) put the old size back (#608).
+	resized := w.platform.primary.requestSize(width, height, tiled, func() {
+		if libwl != nil {
+			libwl.RequestContentSize(width, height)
+		}
+	})
+	if resized {
+		w.platform.WakeUp() // the App's loop picks up the resize and redraws
 	}
+}
+
+// requestSize makes width x height (logical) the window's size unless the
+// compositor owns it (maximized, fullscreen or tiled), calls apply to tell
+// the compositor, and queues the EventResize a configure would, so the App
+// resizes the surface, calls OnResize and redraws. It reports whether it
+// queued one.
+func (w *waylandWindow) requestSize(width, height int, tiled bool, apply func()) bool {
+	if width <= 0 || height <= 0 {
+		return false
+	}
+	w.eventMu.Lock()
+	if w.maximized || w.fullscreen || tiled {
+		w.eventMu.Unlock()
+		return false
+	}
+	changed := width != w.width || height != w.height
+	w.width = width
+	w.height = height
+	w.eventMu.Unlock()
+
+	apply()
+	if !changed {
+		return false
+	}
+	// Same fields as the configure handler's resize (setupInputCallbacks).
+	w.queueEvent(Event{
+		Type:           EventResize,
+		Width:          width,
+		Height:         height,
+		PhysicalWidth:  width,
+		PhysicalHeight: height,
+	})
+	return true
 }
 
 func (w *waylandPlatformWindow) PrepareFrame() PrepareFrameResult {
@@ -994,7 +1042,7 @@ func (w *waylandPlatformWindow) StartDrag(paths []string, done func(DragResult))
 			done(DragCancelled)
 		}
 	}); err != nil {
-		slog.Warn("wayland: StartDrag failed", "err", err)
+		logger().Warn("wayland: StartDrag failed", "err", err)
 		if done != nil {
 			done(DragCancelled)
 		}
@@ -1032,6 +1080,9 @@ func (p *waylandPlatform) Init() error {
 		// p.primary.repeatFd stays -1 from constructor
 	} else {
 		p.primary.repeatFd = fd
+	}
+	if _, ok := envFontScale(); !ok {
+		p.text = watchTextScale(p.WakeUp)
 	}
 
 	return nil
@@ -1210,7 +1261,7 @@ func (p *waylandPlatform) initSingleConnection(config Config) error { //nolint:g
 
 	// Set window properties on C xdg_toplevel
 	libwl.SetTitle(config.Title)
-	libwl.SetAppID("gogpu")
+	libwl.SetAppID(AppIDOrDefault(config.AppID))
 
 	// Set size constraints if not resizable
 	if !config.Resizable {
@@ -1656,7 +1707,11 @@ func (p *waylandPlatform) setupInputCallbacks() {
 			mods := w.getModifiers()
 			pressed := state == wayland.KeyStatePressed
 
-			w.dispatchKeyEvent(gpuKey, mods, pressed)
+			layoutText := ""
+			if pressed {
+				layoutText = w.layoutTextForKey(key)
+			}
+			w.dispatchKeyEvent(gpuKey, mods, pressed, layoutText)
 
 			// Dispatch character input on key press only.
 			// No modifier filtering: xkbcommon handles AltGr (Level3) correctly,
@@ -1670,7 +1725,7 @@ func (p *waylandPlatform) setupInputCallbacks() {
 
 			// Key repeat management (Wayland client-side, ADR-033)
 			if pressed {
-				w.startKeyRepeat(key, gpuKey, mods)
+				w.startKeyRepeat(key, gpuKey)
 			} else {
 				w.stopKeyRepeat(key)
 			}
@@ -1891,6 +1946,47 @@ func (w *waylandWindow) keycodeToRune(keycode uint32) rune {
 	return evdevKeycodeToRune(keycode, shift, capsLock)
 }
 
+// Evdev keycodes whose layout text is control text (Linux input-event-codes).
+const (
+	evdevKeyEscape    = 1
+	evdevKeyBackSpace = 14
+	evdevKeyTab       = 15
+	evdevKeyEnter     = 28
+	evdevKeyKPEnter   = 96
+)
+
+// layoutTextForKey answers LayoutText for a pressed Wayland key: the text
+// the active layout prints with Shift, Caps Lock and level 3 (AltGr) applied
+// and Ctrl, Alt and Meta not applied. The xkb handler answers the
+// untransformed layout keysyms: xkb_state_key_get_utf8 applies the Control
+// keysym transformation (Ctrl+A becomes 0x01), which a shortcut description
+// must not. A dead key with spacing text answers it through its keysym, and
+// control text the layout assigns (Enter "\r", Tab "\t", Escape "\x1b") is
+// kept. Without an xkb keymap the active layout is unknown: only the
+// layout-independent control keys answer text, everything else is empty.
+func (w *waylandWindow) layoutTextForKey(keycode uint32) string {
+	if w.xkb != nil && w.xkb.Ready() {
+		if s := w.xkb.KeyGetLayoutText(keycode); s != "" {
+			return s
+		}
+		if sym := x11.Keysym(w.xkb.KeyGetOneSym(keycode)); sym != 0 {
+			return x11.LayoutTextFromKeysym(sym)
+		}
+		return ""
+	}
+	switch keycode {
+	case evdevKeyEscape:
+		return "\x1b"
+	case evdevKeyBackSpace:
+		return "\b"
+	case evdevKeyTab:
+		return "\t"
+	case evdevKeyEnter, evdevKeyKPEnter:
+		return "\r"
+	}
+	return ""
+}
+
 // eventTimestamp returns the event timestamp as duration since start.
 func (w *waylandWindow) eventTimestamp() time.Duration {
 	return time.Since(w.startTime)
@@ -2014,12 +2110,12 @@ func (w *waylandWindow) dispatchScrollEvent(ev gpucontext.ScrollEvent) {
 }
 
 // dispatchKeyEvent pushes a keyboard event to the event queue.
-func (w *waylandWindow) dispatchKeyEvent(key gpucontext.Key, mods gpucontext.Modifiers, pressed bool) {
+func (w *waylandWindow) dispatchKeyEvent(key gpucontext.Key, mods gpucontext.Modifiers, pressed bool, layoutText string) {
 	evType := EventKeyDown
 	if !pressed {
 		evType = EventKeyUp
 	}
-	w.queueEvent(Event{Type: evType, Key: key, Mods: mods})
+	w.queueEvent(Event{Type: evType, Key: key, Mods: mods, Payload: keyEventPayload(layoutText)})
 }
 
 // queueEvent pushes a platform event to the window's ring buffer queue,
@@ -2035,7 +2131,7 @@ func (w *waylandWindow) queueEvent(event Event) {
 // BUG-INPUT-006: Arms a timerfd that is polled by WaitEvents/PollEvents.
 // All repeat events are generated on the main thread — zero goroutines,
 // zero data races on xkb.Handle or event queue.
-func (w *waylandWindow) startKeyRepeat(evdevKey uint32, gpuKey gpucontext.Key, mods gpucontext.Modifiers) {
+func (w *waylandWindow) startKeyRepeat(evdevKey uint32, gpuKey gpucontext.Key) {
 	w.repeatMu.Lock()
 	defer w.repeatMu.Unlock()
 
@@ -2057,7 +2153,6 @@ func (w *waylandWindow) startKeyRepeat(evdevKey uint32, gpuKey gpucontext.Key, m
 
 	w.repeatKey = evdevKey
 	w.repeatGPUKey = gpuKey
-	w.repeatMods = mods
 
 	// Arm timerfd: initial delay, then periodic at rate (BUG-INPUT-006).
 	if w.repeatFd >= 0 {
@@ -2095,7 +2190,6 @@ func (w *waylandWindow) cancelAllKeyRepeat() {
 func (w *waylandWindow) cancelRepeatLocked() {
 	w.repeatKey = 0
 	w.repeatGPUKey = 0
-	w.repeatMods = 0
 	// Disarm timerfd (zero spec = stop timer).
 	if w.repeatFd >= 0 {
 		var zero unix.ItimerSpec
@@ -2116,7 +2210,6 @@ func (w *waylandWindow) processRepeatTimer() {
 	fd := w.repeatFd
 	evdevKey := w.repeatKey
 	gpuKey := w.repeatGPUKey
-	mods := w.repeatMods
 	w.repeatMu.Unlock()
 
 	if fd < 0 || evdevKey == 0 {
@@ -2141,9 +2234,18 @@ func (w *waylandWindow) processRepeatTimer() {
 		repeats = maxRepeatPerPoll
 	}
 
-	// Generate repeat events on main thread — xkb access is safe here.
+	w.emitKeyRepeats(evdevKey, gpuKey, repeats)
+}
+
+// emitKeyRepeats queues repeats of the held key on the main thread, where
+// xkb access is safe. The modifiers and LayoutText are read once for the
+// batch from the current state, so a modifier or layout change while the key
+// is held applies to the repeats as it does to the committed CharEvent.
+func (w *waylandWindow) emitKeyRepeats(evdevKey uint32, gpuKey gpucontext.Key, repeats uint64) {
+	mods := w.getModifiers()
+	layoutText := w.layoutTextForKey(evdevKey)
 	for range repeats {
-		w.dispatchKeyEvent(gpuKey, mods, true)
+		w.dispatchKeyEvent(gpuKey, mods, true, layoutText)
 		if r := w.keycodeToRune(evdevKey); x11.IsTextRune(r) {
 			w.queueEvent(Event{Type: EventChar, Char: r})
 		}
@@ -2813,6 +2915,9 @@ func evdevKeycodeToRune(keycode uint32, shift, capsLock bool) rune {
 // Same architecture as X11 and Windows platforms: callbacks queue events,
 // PollEvents dequeues one at a time. Ring buffer (ADR-031).
 func (p *waylandPlatform) PollEvents() Event {
+	if p.text.takeChange() {
+		return Event{Type: EventFontScaleChanged}
+	}
 	w := p.primary
 	if p.menu != nil {
 		p.menu.runPending()
@@ -2960,11 +3065,18 @@ func (p *waylandPlatform) ReduceMotion() bool { return detectReduceMotion() }
 // HighContrast returns true if high contrast mode is active.
 func (p *waylandPlatform) HighContrast() bool { return detectHighContrast() }
 
-// FontScale returns font size preference multiplier.
-func (p *waylandPlatform) FontScale() float32 { return detectFontScale() }
+// FontScale returns the text size of the desktop. Compositors tell only the
+// scale of the display, without it.
+func (p *waylandPlatform) FontScale() float32 {
+	if scale, ok := envFontScale(); ok {
+		return scale
+	}
+	return float32(p.text.factor())
+}
 
 // Destroy closes the window and releases resources.
 func (p *waylandPlatform) Destroy() {
+	p.text.close() // it writes to the wakeup pipe
 	p.menu.close()
 
 	p.mu.Lock()

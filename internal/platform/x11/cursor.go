@@ -234,6 +234,14 @@ func (c *Connection) UngrabPointer(timestamp Timestamp) error {
 // Pass srcWindow=0 to warp regardless of current position.
 func (c *Connection) WarpPointer(srcWindow, dstWindow ResourceID,
 	srcX, srcY int16, srcWidth, srcHeight uint16, dstX, dstY int16) error {
+	_, err := c.warpPointer(srcWindow, dstWindow, srcX, srcY, srcWidth, srcHeight, dstX, dstY)
+	return err
+}
+
+// warpPointer is WarpPointer, and answers the sequence number of the request:
+// events with that number or a later one were sent after the warp.
+func (c *Connection) warpPointer(srcWindow, dstWindow ResourceID,
+	srcX, srcY int16, srcWidth, srcHeight uint16, dstX, dstY int16) (uint16, error) {
 	e := NewEncoder(c.byteOrder)
 	e.PutUint8(OpcodeWarpPointer)
 	e.PutUint8(0)  // unused
@@ -247,10 +255,11 @@ func (c *Connection) WarpPointer(srcWindow, dstWindow ResourceID,
 	e.PutInt16(dstX)
 	e.PutInt16(dstY)
 
-	if _, err := c.sendRequest(e.Bytes()); err != nil {
-		return fmt.Errorf("x11: WarpPointer failed: %w", err)
+	seq, err := c.sendRequest(e.Bytes())
+	if err != nil {
+		return 0, fmt.Errorf("x11: WarpPointer failed: %w", err)
 	}
-	return nil
+	return seq, nil
 }
 
 // ChangeWindowCursor changes the cursor attribute of a window.

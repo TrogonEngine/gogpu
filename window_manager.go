@@ -2,13 +2,12 @@ package gogpu
 
 import (
 	"fmt"
-	"log/slog"
 	"sync"
 
-	"github.com/gogpu/gogpu/gpu/types"
-	"github.com/gogpu/gogpu/internal/platform"
 	"github.com/gogpu/gpucontext"
-	"github.com/gogpu/wgpu"
+	wgpu "github.com/trogonengine/gpu"
+	"github.com/trogonengine/platform/gpu/types"
+	"github.com/trogonengine/platform/internal/platform"
 )
 
 // WindowID uniquely identifies a window within the application. Zero is invalid.
@@ -50,6 +49,9 @@ type Window struct {
 	onPointer    func(gpucontext.PointerEvent)
 	onScroll     func(gpucontext.ScrollEvent)
 	visible      bool
+
+	// frameContext is reused by BeginFrame, so a frame allocates no Context.
+	frameContext Context
 }
 
 // ID returns the unique identifier for this window.
@@ -65,6 +67,10 @@ func (w *Window) SetOnDraw(fn func(*Context)) {
 }
 
 // SetOnResize sets the per-window resize callback.
+//
+// A minimized window reports 0x0 on Windows and X11, and its size again when
+// restored: guard any division by width or height (aspect ratios,
+// projection matrices).
 func (w *Window) SetOnResize(fn func(int, int)) {
 	w.onResize = fn
 }
@@ -89,7 +95,7 @@ func (w *Window) safeOnClose() bool {
 	func() {
 		defer func() {
 			if r := recover(); r != nil {
-				slog.Warn("gogpu: panic in window close callback",
+				slogger().Warn("gogpu: panic in window close callback",
 					"windowID", w.id, "panic", r)
 				ok = false
 			}
@@ -280,9 +286,9 @@ func (wm *WindowManager) count() int {
 }
 
 // focusedWindow returns the currently focused window, or nil if none.
-// Used by VSync strategy: focused window = Fifo, others = Immediate (ADR-010).
-// Will be called when VSync switching is wired into the multi-window frame loop.
-func (wm *WindowManager) focusedWindow() *Window { //nolint:unused // VSync switching will call this when surface reconfigure is wired
+// Used to hand the IME on when a window closes, and by the VSync strategy:
+// focused window = Fifo, others = Immediate (ADR-010).
+func (wm *WindowManager) focusedWindow() *Window {
 	wm.mu.RLock()
 	defer wm.mu.RUnlock()
 	if wm.focused == 0 {
@@ -353,6 +359,7 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 	}
 
 	// Create platform window via PlatformManager.
+	config.AppID = a.config.AppID // one application, one ID for all its windows
 	platWindow, err := a.manager.CreateWindow(platformWindowConfig(config, a.config.GraphicsAPI))
 	if err != nil {
 		return nil, fmt.Errorf("gogpu: create window: %w", err)
@@ -362,10 +369,12 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 	// GPU operations are thread-bound; surface creation must happen there.
 	var surface *wgpu.Surface
 	var surfaceErr error
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	if err := a.renderLoop.RunOnRenderThreadVoid(func() {
 		displayHandle, windowHandle := platWindow.GetHandle()
 		surface, surfaceErr = a.renderer.instance.CreateSurface(displayHandle, windowHandle)
-	})
+	}); err != nil {
+		surfaceErr = err
+	}
 	if surfaceErr != nil {
 		platWindow.Destroy()
 		return nil, fmt.Errorf("gogpu: create surface: %w", surfaceErr)
@@ -383,18 +392,23 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 	}
 
 	// Configure surface with initial dimensions on the render thread.
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	if err := a.renderLoop.RunOnRenderThreadVoid(func() {
 		pw, ph := platWindow.PhysicalSize()
 		if pw > 0 && ph > 0 {
 			ws.width = uint32(pw)  //nolint:gosec // G115: validated positive above
 			ws.height = uint32(ph) //nolint:gosec // G115: validated positive above
 			if cfgErr := ws.configure(a.renderer.device, a.renderer.adapter); cfgErr != nil {
-				slog.Warn("gogpu: failed to configure secondary surface", "err", cfgErr)
+				slogger().Warn("gogpu: failed to configure secondary surface", "err", cfgErr)
 			} else {
 				ws.state = SurfaceConfigured
 			}
 		}
-	})
+	}); err != nil {
+		// The render thread stopped between surface creation and
+		// configuration; it can no longer release the surface either.
+		platWindow.Destroy()
+		return nil, fmt.Errorf("gogpu: configure surface: %w", err)
+	}
 
 	// Show the window now that the GPU surface is ready — mirrors the primary
 	// window path in app.go where Show() is called after GPU init.
@@ -422,8 +436,9 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 
 	// Install live-resize hook for macOS so this window re-renders during drag.
 	// Without it, AppKit stretches the last frame to fill the new window size.
-	// Mirrors the primary window hook in registerPrimaryWindow.
-	if lr, ok := platWindow.(platform.LiveResizeRenderer); ok {
+	// Mirrors the primary window hook Run installs. A HostLoop installs none,
+	// so nothing draws inside its PumpEvents.
+	if lr, ok := platWindow.(platform.LiveResizeRenderer); ok && a.loopOwner != loopOwnerHostLoop {
 		capturedW := w
 		capturedWS := ws
 		lr.SetLiveResizeHook(func() {
@@ -432,7 +447,7 @@ func (a *App) NewWindow(config Config) (*Window, error) {
 			}
 			physW, physH := platWindow.PhysicalSize()
 			if physW > 0 && physH > 0 {
-				a.renderLoop.RunOnRenderThreadVoid(func() {
+				a.onRenderThread(func() {
 					capturedWS.resize(physW, physH, a.renderer.device, a.renderer.adapter)
 				})
 			}
@@ -476,6 +491,7 @@ func (a *App) WindowCount() int {
 func platformWindowConfig(config Config, api types.GraphicsAPI) platform.Config {
 	return platform.Config{
 		Title:       config.Title,
+		AppID:       config.AppID,
 		Width:       config.Width,
 		Height:      config.Height,
 		Resizable:   config.Resizable,
@@ -517,10 +533,18 @@ func (a *App) closeSecondaryWindow(id WindowID) {
 
 	// Release GPU surface on the render thread.
 	if surface := w.surface; surface != nil {
-		a.renderLoop.RunOnRenderThreadVoid(func() {
+		a.onRenderThread(func() {
 			surface.destroy()
 		})
 		w.surface = nil
+	}
+
+	// The IME follows the focus: hand it to the window that keeps the focus
+	// instead of leaving it on (or dropping it from) the closed one.
+	if a.detachIMEWindow(w.platWindow) {
+		if next := a.windowManager.focusedWindow(); next != nil && next.platWindow != nil {
+			a.attachIMEWindow(next.platWindow)
+		}
 	}
 
 	// Destroy the platform window. Hide it first: on Linux the primary

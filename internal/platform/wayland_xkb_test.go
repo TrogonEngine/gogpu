@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gogpu/gogpu/internal/platform/eventqueue"
-	"github.com/gogpu/gogpu/internal/platform/xkb"
 	"github.com/gogpu/gpucontext"
+	"github.com/trogonengine/platform/internal/platform/eventqueue"
+	"github.com/trogonengine/platform/internal/platform/xkb"
 )
 
 // TestWaylandXKBKeyDispatch verifies that when xkbcommon is available (Ready),
@@ -270,6 +270,9 @@ type mockXKBHandle struct {
 	mu               sync.Mutex
 	ready            bool
 	result           string
+	layoutText       string            // untransformed layout text; KeyGetLayoutText
+	layoutByGroup    map[uint32]string // optional per-layout LayoutText (by lastGroup)
+	oneSym           uint32
 	lastGroup        uint32
 	updateMaskCalled int
 	setKeymapFD      int
@@ -286,6 +289,29 @@ func (m *mockXKBHandle) KeyGetComposedUtf8(keycode uint32) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.result
+}
+
+func (m *mockXKBHandle) KeyGetUtf8(keycode uint32) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.result
+}
+
+func (m *mockXKBHandle) KeyGetLayoutText(uint32) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.layoutByGroup != nil {
+		if s, ok := m.layoutByGroup[m.lastGroup]; ok {
+			return s
+		}
+	}
+	return m.layoutText
+}
+
+func (m *mockXKBHandle) KeyGetOneSym(uint32) uint32 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.oneSym
 }
 
 func (m *mockXKBHandle) UpdateMask(modsDepressed, modsLatched, modsLocked, layoutDepressed, layoutLatched, layoutLocked uint32) {
@@ -331,7 +357,11 @@ func dispatchKeyWithXKB(w *waylandWindow, keycode uint32, mods gpucontext.Modifi
 	}
 
 	gpuKey := evdevToKey(keycode)
-	w.dispatchKeyEvent(gpuKey, w.getModifiers(), pressed)
+	layoutText := ""
+	if pressed {
+		layoutText = w.layoutTextForKey(keycode)
+	}
+	w.dispatchKeyEvent(gpuKey, w.getModifiers(), pressed, layoutText)
 
 	// Character dispatch on press only, no modifier filtering.
 	// xkbcommon handles AltGr (Level3) correctly.

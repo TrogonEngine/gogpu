@@ -23,7 +23,7 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/go-webgpu/goffi/ffi"
+	"github.com/trogonengine/goffi/ffi"
 )
 
 // cWlMessage matches C struct wl_message on 64-bit Linux (24 bytes).
@@ -617,6 +617,12 @@ func (h *LibwaylandHandle) RequestContentSize(width, height int) {
 	_ = h.flush()
 }
 
+// IsTiled reports whether the compositor last configured the window tiled
+// (any xdg_toplevel tiled_* state), when it owns the window's size.
+func (h *LibwaylandHandle) IsTiled() bool {
+	return h.tiled.Load()
+}
+
 // setRequestedContentSize records a client-chosen content size, so that
 // windowGeometry and the damage in xdgSurfaceConfigureCb use it.
 func (h *LibwaylandHandle) setRequestedContentSize(width, height int) {
@@ -649,6 +655,27 @@ func (h *LibwaylandHandle) SetFullscreen() {
 		return
 	}
 	h.marshalVoid(h.xdgToplevel, 11, 0) // NULL output = default
+}
+
+// SetFullscreenOn requests fullscreen mode on one output, named by its
+// registry global. A window already fullscreen moves to that output.
+func (h *LibwaylandHandle) SetFullscreenOn(global, version uint32) error {
+	if h.xdgToplevel == 0 {
+		return fmt.Errorf("wayland: the window has no toplevel")
+	}
+	output, ok := h.outputs[global]
+	if !ok {
+		var err error
+		if output, err = h.registryBind(global, h.outputInterface, version); err != nil {
+			return err
+		}
+		if h.outputs == nil {
+			h.outputs = map[uint32]uintptr{}
+		}
+		h.outputs[global] = output
+	}
+	h.MarshalVoidOnToplevel(uint32(xdgToplevelSetFullscreen), output)
+	return nil
 }
 
 // Toplevel returns the xdg_toplevel proxy pointer.

@@ -2,10 +2,11 @@ package gogpu
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/gogpu/gputypes"
-	"github.com/gogpu/wgpu"
+	wgpu "github.com/trogonengine/gpu"
 )
 
 // newIdentityPresentTarget returns a software renderer whose primary target
@@ -267,4 +268,73 @@ func TestTextureUsageAddsCopySrcOnlyForPixelPresent(t *testing.T) {
 	if textureUsage(true)&gputypes.TextureUsageCopySrc == 0 {
 		t.Error("CPU adapters did not get CopySrc")
 	}
+}
+
+// assertNoNilTexBindGroup fails if a bind group was cached for a nil view.
+func assertNoNilTexBindGroup(t *testing.T, r *Renderer) {
+	t.Helper()
+	if _, ok := r.texBindGroupCache[nil]; ok {
+		t.Error("texBindGroupCache holds a bind group for a nil view")
+	}
+}
+
+// TestPresentTextureRejectsDestroyedTexture: PresentTexture validates the
+// texture like DrawTexture does.
+func TestPresentTextureRejectsDestroyedTexture(t *testing.T) {
+	r, ws, ctx := newIdentityPresentTarget(t, 2, 2)
+	tex := newTestTexture(t, r, 2, 2, patternRGBA(2, 2), true)
+	tex.Destroy()
+
+	if err := ctx.PresentTexture(tex); !errors.Is(err, ErrTextureDestroyed) {
+		t.Fatalf("PresentTexture(destroyed) = %v, want ErrTextureDestroyed", err)
+	}
+	if ws.identityPresent != nil {
+		t.Error("destroyed texture was deferred for presentation")
+	}
+	r.endFrameForSurface(ws)
+	assertNoNilTexBindGroup(t, r)
+}
+
+// TestDeferredPresentTextureDestroyedBeforeEndFrame: a texture destroyed
+// after PresentTexture deferred it is skipped, not drawn with a nil view.
+func TestDeferredPresentTextureDestroyedBeforeEndFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		materialize bool // force materialization by drawing another quad
+	}{
+		{name: "end frame"},
+		{name: "next draw", materialize: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, ws, ctx := newIdentityPresentTarget(t, 2, 2)
+			tex := newTestTexture(t, r, 2, 2, patternRGBA(2, 2), true)
+			other := newTestTexture(t, r, 2, 2, patternRGBA(2, 2), true)
+
+			if err := ctx.PresentTexture(tex); err != nil {
+				t.Fatalf("PresentTexture: %v", err)
+			}
+			if ws.identityPresent != tex {
+				t.Fatal("identity PresentTexture was not deferred")
+			}
+			tex.Destroy()
+			if tc.materialize {
+				if err := ctx.DrawTexture(other, 0, 0); err != nil {
+					t.Fatalf("DrawTexture: %v", err)
+				}
+			}
+			r.endFrameForSurface(ws)
+			assertNoNilTexBindGroup(t, r)
+		})
+	}
+}
+
+func TestGetOrCreateTexBindGroupRejectsDestroyedTexture(t *testing.T) {
+	r := &Renderer{}
+	if _, err := r.getOrCreateTexBindGroup(nil); !errors.Is(err, ErrTextureNil) {
+		t.Errorf("nil texture: err = %v, want ErrTextureNil", err)
+	}
+	if _, err := r.getOrCreateTexBindGroup(&Texture{}); !errors.Is(err, ErrTextureDestroyed) {
+		t.Errorf("destroyed texture: err = %v, want ErrTextureDestroyed", err)
+	}
+	assertNoNilTexBindGroup(t, r)
 }

@@ -549,3 +549,41 @@ func KeysymToRune(sym Keysym) (rune, bool) {
 
 	return 0, false
 }
+
+// KeysymLabel returns what is printed on a key that gives sym: its character,
+// in upper case for letters. Keys without a visible character give "".
+func KeysymLabel(sym Keysym) string {
+	r, ok := KeysymToRune(sym)
+	if !ok || !unicode.IsGraphic(r) || unicode.IsSpace(r) {
+		return ""
+	}
+	// German keyboards print the sharp s in lower case.
+	if r != 'ß' {
+		r = unicode.ToUpper(r)
+	}
+	return string(r)
+}
+
+// LayoutTextFromKeysym returns the layout text a keysym stands for: its
+// printable character, a dead key's spacing accent when it has one, or the
+// control text the layout assigns — Return "\r", Tab "\t", Backspace "\b",
+// Escape "\x1b", Linefeed "\n". Empty for a keysym with no text (F-keys,
+// modifiers, dead keys with no spacing text).
+func LayoutTextFromKeysym(sym Keysym) string {
+	switch sym {
+	case KeysymReturn, KeysymKPEnter:
+		return "\r"
+	case KeysymTab:
+		return "\t"
+	case KeysymBackSpace:
+		return "\b"
+	case KeysymEscape:
+		return "\x1b"
+	case KeysymLinefeed:
+		return "\n"
+	}
+	if r, ok := KeysymToRune(sym); ok {
+		return string(r)
+	}
+	return ""
+}

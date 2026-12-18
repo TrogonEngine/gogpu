@@ -2,14 +2,13 @@ package gogpu
 
 import (
 	"fmt"
-	"log/slog"
 	"unsafe"
 
-	"github.com/gogpu/gogpu/gmath"
-	"github.com/gogpu/gogpu/internal/compositor"
 	"github.com/gogpu/gpucontext"
 	"github.com/gogpu/gputypes"
-	"github.com/gogpu/wgpu"
+	wgpu "github.com/trogonengine/gpu"
+	"github.com/trogonengine/platform/gmath"
+	"github.com/trogonengine/platform/internal/compositor"
 )
 
 // Context provides drawing operations for a single frame.
@@ -278,6 +277,17 @@ func (c *Context) SurfaceView() *wgpu.TextureView {
 		return nil
 	}
 	ws.materializeIdentityPresent()
+	// The caller records and submits its own passes into the view. A deferred
+	// clear and any work already recorded in the shared frame encoder must
+	// reach the queue first, or EndFrame would submit them after the external
+	// work and wipe it.
+	if !ws.flushClear(ws.renderer.device, ws.renderer) {
+		return nil
+	}
+	if err := ws.submitFrameEncoder(ws.renderer); err != nil {
+		// The recorded work is lost; the view is still usable.
+		slogger().Error("submit shared frame encoder before SurfaceView failed", "err", err)
+	}
 	ws.surfaceExposed = true
 	ws.hasGPUWork = true
 	return ws.renderView()
@@ -296,15 +306,18 @@ func (c *Context) CommandEncoder() *wgpu.CommandEncoder {
 		return nil
 	}
 	encoder, err := ws.ensureFrameEncoder()
+	if err != nil && ws.acquireTimedOut {
+		return nil // a skipped frame, which is already logged
+	}
 	if err != nil {
-		slog.Error("gogpu: shared frame encoder unavailable", "err", err)
+		slogger().Error("gogpu: shared frame encoder unavailable", "err", err)
 		return nil
 	}
 	// A textured-quad run may keep its render pass open for batching. Close it
 	// before lending the encoder to an external renderer so its pass can be
 	// recorded in the exact call-order position requested by the caller.
 	if err := ws.endTexturedQuadPass(); err != nil {
-		slog.Error("gogpu: shared frame encoder unavailable after textured quad pass", "err", err)
+		slogger().Error("gogpu: shared frame encoder unavailable after textured quad pass", "err", err)
 		return nil
 	}
 	// Deferred clears must precede every externally recorded pass. Flushing
@@ -321,7 +334,8 @@ func (c *Context) CommandEncoder() *wgpu.CommandEncoder {
 // This is the universal path for presenting pre-rendered content (e.g., from
 // ggcanvas.Flush) on any backend including software.
 // The tex parameter must be a *gogpu.Texture. Returns an error if tex is nil
-// or not the expected type.
+// or not the expected type, and one matching wgpu.ErrTimeout if the surface had
+// no image in time: nothing was presented, and the app draws another frame.
 func (c *Context) PresentTexture(tex any) error {
 	if tex == nil {
 		return fmt.Errorf("gogpu: PresentTexture called with nil texture")
@@ -330,11 +344,11 @@ func (c *Context) PresentTexture(tex any) error {
 	if !ok {
 		return fmt.Errorf("gogpu: PresentTexture expects *gogpu.Texture, got %T", tex)
 	}
-	if t == nil {
-		return fmt.Errorf("gogpu: PresentTexture called with nil *Texture")
+	if err := validateTexture(t); err != nil {
+		return fmt.Errorf("gogpu: PresentTexture: %w", err)
 	}
 	ws := c.activeSurface()
-	slog.Debug("gogpu: PresentTexture",
+	slogger().Debug("gogpu: PresentTexture",
 		"texW", t.width, "texH", t.height,
 		"surfaceW", ws.width, "surfaceH", ws.height,
 		"scale", c.scaleFactor,
@@ -346,6 +360,9 @@ func (c *Context) PresentTexture(tex any) error {
 		ws.identityPresent = t
 		ws.hasGPUWork = true
 		return nil
+	}
+	if ws.acquireTimedOut {
+		return errFrameSkipped
 	}
 	return c.renderer.drawTexturedQuad(c.renderer.activeSurface(), t, fullSurfaceQuad(ws))
 }

@@ -30,25 +30,37 @@ func TestEventSourceCallbackRegistration(t *testing.T) {
 
 	t.Run("OnKeyPress", func(t *testing.T) {
 		called := false
-		es.OnKeyPress(func(key gpucontext.Key, mods gpucontext.Modifiers) {
+		var got gpucontext.KeyEvent
+		es.OnKeyPress(func(ev gpucontext.KeyEvent) {
 			called = true
+			got = ev
 		})
 		adapter := es.(*eventSourceAdapter)
-		adapter.dispatchKeyPress(gpucontext.KeyA, gpucontext.ModShift)
+		adapter.dispatchKeyPress(gpucontext.KeyEvent{Key: gpucontext.KeyA, Mods: gpucontext.ModShift, Pressed: true})
 		if !called {
-			t.Error("OnKeyPress callback was not called")
+			t.Fatal("OnKeyPress callback was not called")
+		}
+		want := gpucontext.KeyEvent{Key: gpucontext.KeyA, Mods: gpucontext.ModShift, Pressed: true}
+		if got != want {
+			t.Errorf("OnKeyPress KeyEvent = %+v, want %+v", got, want)
 		}
 	})
 
 	t.Run("OnKeyRelease", func(t *testing.T) {
 		called := false
-		es.OnKeyRelease(func(key gpucontext.Key, mods gpucontext.Modifiers) {
+		var got gpucontext.KeyEvent
+		es.OnKeyRelease(func(ev gpucontext.KeyEvent) {
 			called = true
+			got = ev
 		})
 		adapter := es.(*eventSourceAdapter)
-		adapter.dispatchKeyRelease(gpucontext.KeyA, gpucontext.ModShift)
+		adapter.dispatchKeyRelease(gpucontext.KeyEvent{Key: gpucontext.KeyA, Mods: gpucontext.ModShift})
 		if !called {
-			t.Error("OnKeyRelease callback was not called")
+			t.Fatal("OnKeyRelease callback was not called")
+		}
+		want := gpucontext.KeyEvent{Key: gpucontext.KeyA, Mods: gpucontext.ModShift, Pressed: false}
+		if got != want {
+			t.Errorf("OnKeyRelease KeyEvent = %+v, want %+v", got, want)
 		}
 	})
 
@@ -161,8 +173,8 @@ func TestEventSourceNilCallbacks(t *testing.T) {
 
 	// These should not panic
 	t.Run("NilCallbacks", func(t *testing.T) {
-		adapter.dispatchKeyPress(gpucontext.KeyA, 0)
-		adapter.dispatchKeyRelease(gpucontext.KeyA, 0)
+		adapter.dispatchKeyPress(gpucontext.KeyEvent{Key: gpucontext.KeyA, Pressed: true})
+		adapter.dispatchKeyRelease(gpucontext.KeyEvent{Key: gpucontext.KeyA})
 		adapter.dispatchTextInput("test")
 		adapter.dispatchPointerEvent(gpucontext.PointerEvent{PointerType: gpucontext.PointerTypeMouse})
 		adapter.dispatchScrollEventDetailed(gpucontext.ScrollEvent{})

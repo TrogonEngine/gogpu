@@ -15,7 +15,7 @@ const (
 	XkbMinorOpcodeUseExtension = 0 // negotiate version
 	XkbMinorOpcodeSelectEvents = 1 // subscribe to events
 	XkbMinorOpcodeGetState     = 4 // get current keyboard state
-	// XkbMinorOpcodePerClientFlags sets per-client XKB behaviour.
+	// XkbMinorOpcodePerClientFlags sets per-client XKB behavior.
 	XkbMinorOpcodePerClientFlags = 21
 
 	// xkbPCFDetectableAutoRepeat suppresses the KeyRelease before each
@@ -89,9 +89,11 @@ func (c *Connection) InitXkb() (*XkbExtension, error) {
 	// Step 5: detectable auto-repeat (ADR-033). Per-client flags apply only
 	// to the connection that sets them, so this must be the connection that
 	// receives the key events. Without it a held key arrives as
-	// KeyRelease+KeyPress pairs, indistinguishable from real releases.
+	// KeyRelease+KeyPress pairs, and the reader drops the releases itself.
 	if ok, err := c.xkbSetDetectableAutoRepeat(xkb.MajorOpcode); err != nil || !ok {
 		logger().Debug("xkb: detectable auto-repeat unavailable", "err", err)
+	} else {
+		c.detectableRepeat.Store(true)
 	}
 
 	return xkb, nil

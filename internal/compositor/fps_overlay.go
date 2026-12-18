@@ -3,7 +3,6 @@ package compositor
 import (
 	"fmt"
 	"image"
-	"log/slog"
 	"os"
 	"strings"
 	"sync"
@@ -11,7 +10,7 @@ import (
 
 	"github.com/gogpu/gpucontext"
 	"github.com/gogpu/gputypes"
-	"github.com/gogpu/wgpu"
+	wgpu "github.com/trogonengine/gpu"
 )
 
 // Compile-time interface check: FPSDebugOverlay must implement DebugOverlay.
@@ -104,6 +103,10 @@ type FPSDebugOverlay struct {
 	// Shared GPU pipeline resources -- lazy init on first Draw.
 	*OverlayPipeline
 
+	// pipelineErr remembers a failed pipeline init; the overlay then stops
+	// drawing instead of retrying every frame.
+	pipelineErr error
+
 	// Device is the GPU device for pipeline creation and uniform writes.
 	Device *wgpu.Device
 
@@ -112,6 +115,14 @@ type FPSDebugOverlay struct {
 
 	// Mode captures overlay vs log settings.
 	Mode FPSDebugMode
+}
+
+// Destroy releases the overlay's GPU pipeline resources. The overlay
+// re-creates them if it draws again.
+func (o *FPSDebugOverlay) Destroy() {
+	o.OverlayPipeline.Destroy()
+	o.OverlayPipeline = nil
+	o.pipelineErr = nil
 }
 
 // Name returns the overlay identifier for registration and env var filtering.
@@ -189,7 +200,7 @@ func (o *FPSDebugOverlay) logFPS(now time.Time, frameNumber uint64) {
 	}
 	o.lastLog = now
 	stats := o.computeStats()
-	slog.Debug("gogpu: fps",
+	logger().Debug("gogpu: fps",
 		"fps", fmt.Sprintf("%.1f", stats.FPS),
 		"frame_time_avg", fmt.Sprintf("%.1fms", float64(stats.Avg.Microseconds())/1000.0),
 		"min", fmt.Sprintf("%.1fms", float64(stats.Min.Microseconds())/1000.0),
@@ -201,13 +212,10 @@ func (o *FPSDebugOverlay) logFPS(now time.Time, frameNumber uint64) {
 // renderBar draws the FPS bar (background + colored bar) in the top-right
 // corner of the surface via instanced draw (2 instances, 1 draw call).
 func (o *FPSDebugOverlay) renderBar(ctx gpucontext.DebugOverlayContext) {
-	if o.OverlayPipeline == nil || !o.Inited {
-		p, err := InitOverlayPipeline(o.Device, o.SurfaceFormat, "FPS", OverlayShaderSource)
-		if err != nil {
-			slog.Error("gogpu: fps overlay pipeline init failed", "err", err)
-			return
-		}
-		o.OverlayPipeline = p
+	var ok bool
+	ok, o.pipelineErr = ensureOverlayPipeline(&o.OverlayPipeline, o.pipelineErr, o.Device, o.SurfaceFormat, "FPS")
+	if !ok {
+		return
 	}
 
 	stats := o.computeStats()

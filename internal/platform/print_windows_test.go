@@ -98,15 +98,15 @@ func TestSpoolWindowsDocumentUsesGDIPassthroughAndCleansUp(t *testing.T) {
 			return 1
 		},
 		startPage: func(uintptr) int32 { callsSeen = append(callsSeen, "start-page"); return 1 },
-		escape: func(_ uintptr, escape int32, count uint32, input, _ uintptr) int32 {
+		escape: func(_ uintptr, escape int32, count uint32, input unsafe.Pointer, _ uintptr) int32 {
 			if escape != passthroughEscape {
 				t.Fatalf("escape code = %d, want %d", escape, passthroughEscape)
 			}
 			callsSeen = append(callsSeen, "escape")
-			if input == 0 {
+			if input == nil {
 				t.Fatal("PASSTHROUGH input pointer is nil")
 			}
-			in := unsafe.Slice((*byte)(unsafe.Pointer(input)), count) //nolint:govet // pinned for the call
+			in := unsafe.Slice((*byte)(input), count)
 			n := int(binary.LittleEndian.Uint16(in))
 			if n+2 != int(count) {
 				t.Fatalf("PASSTHROUGH length prefix = %d, input count = %d", n, count)
@@ -165,7 +165,7 @@ func TestSpoolWindowsDocumentClearsAbortBeforeDeletingHDC(t *testing.T) {
 	calls := windowsPrintSyscalls{
 		startDoc:  func(uintptr, *printDocInfo) int32 { return 1 },
 		startPage: func(uintptr) int32 { return 1 },
-		escape:    func(uintptr, int32, uint32, uintptr, uintptr) int32 { return 1 },
+		escape:    func(uintptr, int32, uint32, unsafe.Pointer, uintptr) int32 { return 1 },
 		endPage:   func(uintptr) int32 { return 1 },
 		endDoc:    func(uintptr) int32 { return 1 },
 		deleteDC: func(uintptr) int32 {

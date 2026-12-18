@@ -1,6 +1,6 @@
 package gogpu
 
-import "github.com/gogpu/gogpu/internal/platform"
+import "github.com/trogonengine/platform/internal/platform"
 
 // MenuRole maps to standard menu items.
 type MenuRole int
@@ -81,13 +81,7 @@ type SystemMenuHandle struct {
 // AddItem appends a new item to the system menu.
 func (h *SystemMenuHandle) AddItem(item MenuItem) bool {
 	if h.manager != nil {
-		return h.manager.AddToSystemMenu(h.menu, []platform.MenuItem{{
-			Title:     item.Title,
-			Action:    item.Action,
-			Role:      platform.MenuRole(item.Role),
-			Disabled:  item.Disabled,
-			Separator: item.Separator,
-		}})
+		return h.manager.AddToSystemMenu(h.menu, convertMenuToPlatformItems([]MenuItem{item}))
 	}
 	if h.app != nil && h.app.pendingSystemMenuItems != nil {
 		h.app.pendingSystemMenuItems[SystemMenu(h.menu)] = append(

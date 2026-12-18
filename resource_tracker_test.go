@@ -3,6 +3,7 @@ package gogpu
 import (
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -293,4 +294,50 @@ func TestApp_UntrackResource_NilTracker(t *testing.T) {
 func TestResourceTracker_SatisfiesInterface(t *testing.T) {
 	// Compile-time check
 	var _ io.Closer = (*mockCloser)(nil)
+}
+
+type orderCloser struct {
+	name  string
+	order *[]string
+}
+
+func (c *orderCloser) Close() error {
+	*c.order = append(*c.order, c.name)
+	return nil
+}
+
+// Untracking one resource keeps the LIFO close order of the others.
+func TestResourceTrackerUntrackKeepsLIFOOrder(t *testing.T) {
+	var order []string
+	tr := &resourceTracker{}
+	cs := make([]*orderCloser, 4)
+	for i, name := range []string{"a", "b", "c", "d"} {
+		cs[i] = &orderCloser{name: name, order: &order}
+		tr.Track(cs[i], name)
+	}
+	tr.Untrack(cs[1])
+	if err := tr.CloseAll(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(order, ""), "dca"; got != want {
+		t.Fatalf("close order = %q, want %q", got, want)
+	}
+}
+
+type funcCloser func() error
+
+func (f funcCloser) Close() error { return f() }
+
+// A closer of an uncomparable type must not make Untrack panic.
+func TestResourceTrackerUntrackUncomparableCloser(t *testing.T) {
+	tr := &resourceTracker{}
+	closed := 0
+	tr.Track(funcCloser(func() error { closed++; return nil }), "func")
+	tr.Untrack(funcCloser(func() error { return nil }))
+	if err := tr.CloseAll(); err != nil {
+		t.Fatal(err)
+	}
+	if closed != 1 {
+		t.Fatalf("func closer closed %d times, want 1", closed)
+	}
 }

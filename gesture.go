@@ -85,10 +85,9 @@ func (g *GestureRecognizer) HandlePointer(e gpucontext.PointerEvent) {
 		g.touchesChanged = true
 
 	case gpucontext.PointerMove:
-		// Update existing pointer position
+		// Update existing pointer position. Prev keeps the position of the
+		// last EndFrame so several moves in one frame add up to one delta.
 		if p, ok := g.activePointers[e.PointerID]; ok {
-			p.PrevX = p.X
-			p.PrevY = p.Y
 			p.X = e.X
 			p.Y = e.Y
 		}

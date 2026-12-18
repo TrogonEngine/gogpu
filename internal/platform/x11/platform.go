@@ -14,17 +14,18 @@ import (
 	"time"
 	"unsafe"
 
-	"github.com/go-webgpu/goffi/ffi"
-	"github.com/go-webgpu/goffi/types"
-	"github.com/gogpu/gogpu/internal/platform/eventqueue"
-	xkbcommon "github.com/gogpu/gogpu/internal/platform/xkb"
 	"github.com/gogpu/gpucontext"
+	"github.com/trogonengine/goffi/ffi"
+	"github.com/trogonengine/goffi/types"
+	"github.com/trogonengine/platform/internal/platform/eventqueue"
+	xkbcommon "github.com/trogonengine/platform/internal/platform/xkb"
 )
 
 // Config holds configuration for creating a platform window.
 // This mirrors platform.Config to avoid import cycles.
 type Config struct {
 	Title       string
+	AppID       string // WM_CLASS instance and class; "" keeps "gogpu"/"GoGPU"
 	Width       int
 	Height      int
 	Resizable   bool
@@ -78,6 +79,11 @@ type PlatformEvent struct {
 	Key  gpucontext.Key
 	Mods gpucontext.Modifiers
 
+	// LayoutText (EventTypeKeyDown): the text the active keyboard layout
+	// assigns to the key press, with Shift and Caps Lock applied and Ctrl/Alt
+	// ignored; control text the layout assigns is kept. Empty on release.
+	LayoutText string
+
 	// Character input (EventTypeChar)
 	Char rune
 
@@ -89,8 +95,8 @@ type PlatformEvent struct {
 
 	// File drag-and-drop (EventTypeDragEnter, EventTypeDragDrop, EventTypeDragMove, EventTypeDragLeave)
 	DragPaths []string // file paths (set on DragEnter and DragDrop)
-	DragX     float64  // drop/hover position in physical pixels
-	DragY     float64  // drop/hover position in physical pixels
+	DragX     float64  // drop/hover position, window-local, in logical DIP
+	DragY     float64  // drop/hover position, window-local, in logical DIP
 }
 
 // xlibHandle holds the Xlib Display* pointer required for Vulkan surface creation.
@@ -159,9 +165,10 @@ type x11Window struct {
 	cursorMode      int
 	savedMouseX     float64 // saved position before locking
 	savedMouseY     float64
-	cursorCenterX   int16 // window center for warp-back in locked mode
+	cursorCenterX   int16 // where locked mode warps the pointer back to: the window center
 	cursorCenterY   int16
-	cursorGrabbed   bool // whether XGrabPointer is active
+	lock            pointerLock
+	cursorGrabbed   bool // whether XGrabPointer is active (written under Platform.mu and eventMu)
 	grabOwnerEvents bool // owner_events of the active locked-mode grab
 
 	// rawMotion is true while XI_RawMotion is selected on the root window
@@ -222,6 +229,7 @@ type Platform struct {
 
 	// DPI scale factor (from Xft.dpi or screen physical size) — process-level
 	scaleFactor float64
+	xftScale    float64 // the same from Xft.dpi, 0 without one
 
 	// Cursor resources — process-level (shared across windows)
 	cursorFontID  ResourceID         // "cursor" font ID (0 = not opened yet)
@@ -248,6 +256,9 @@ type Platform struct {
 
 	// XDND (X Drag-and-Drop) protocol atoms. Nil if init failed (non-fatal).
 	xdnd *xdndAtoms
+
+	// xdndTestConn replaces conn for the XDND target in tests (nil in production).
+	xdndTestConn xdndConn
 
 	// Window registry keyed by X11 ResourceID for event routing.
 	windowMu sync.RWMutex
@@ -521,6 +532,17 @@ func (p *Platform) Init(config Config) error {
 	return nil
 }
 
+// WMClass returns the WM_CLASS instance and class names for an
+// application ID. Desktop shells match the class against a desktop
+// entry's StartupWMClass, so both carry the ID unchanged; an empty ID
+// keeps the historical "gogpu"/"GoGPU".
+func WMClass(appID string) (instance, class string) {
+	if appID == "" || appID == "gogpu" {
+		return "gogpu", "GoGPU"
+	}
+	return appID, appID
+}
+
 // applyWindowProperties sets all WM properties on a newly created window.
 // Fatal properties (title, protocols, class) return an error; the rest are non-fatal.
 func (p *Platform) applyWindowProperties(conn *Connection, window ResourceID, atoms *StandardAtoms, config Config) error {
@@ -530,7 +552,8 @@ func (p *Platform) applyWindowProperties(conn *Connection, window ResourceID, at
 	if err := conn.SetWMProtocols(window, atoms); err != nil {
 		return fmt.Errorf("x11: failed to set WM protocols: %w", err)
 	}
-	if err := conn.SetWMClass(window, "gogpu", "GoGPU"); err != nil {
+	instance, class := WMClass(config.AppID)
+	if err := conn.SetWMClass(window, instance, class); err != nil {
 		return fmt.Errorf("x11: failed to set WM class: %w", err)
 	}
 	_ = conn.SetWMPID(window, atoms)
@@ -582,6 +605,10 @@ func (p *Platform) ScaleFactor() float64 {
 	return p.scaleFactor
 }
 
+// XftScale returns the scale factor in Xft.dpi during Init, and 0 if there was
+// none and [Platform.ScaleFactor] has it from somewhere else.
+func (p *Platform) XftScale() float64 { return p.xftScale }
+
 // physicalToLogical converts X11 physical pixel coordinates to logical DIP.
 // X11 events report physical pixels; all other platforms (Windows, macOS,
 // Wayland, Browser) deliver logical DIP coordinates. This conversion ensures
@@ -624,6 +651,7 @@ func (p *Platform) queryScaleFactor() float64 {
 				scale := dpi / 96.0
 				// Clamp to reasonable range [0.5, 8.0]
 				if scale >= 0.5 && scale <= 8.0 {
+					p.xftScale = scale
 					return scale
 				}
 			}
@@ -667,6 +695,7 @@ func (p *Platform) queryScaleFactorFromXftDPI() float64 {
 			scale := dpi / 96.0
 			// Clamp to reasonable range [0.5, 8.0]
 			if scale >= 0.5 && scale <= 8.0 {
+				p.xftScale = scale
 				return scale
 			}
 		}
@@ -1034,24 +1063,7 @@ func (p *Platform) handleEvent(event Event) PlatformEvent {
 	switch e := event.(type) {
 	case *ConfigureNotifyEvent:
 		if e.Window == w.window {
-			newWidth := int(e.Width)
-			newHeight := int(e.Height)
-			w.eventMu.Lock()
-			changed := newWidth != w.width || newHeight != w.height
-			if changed {
-				w.width = newWidth
-				w.height = newHeight
-			}
-			// A minimized window reports 0x0; the restore reports the size.
-			minimized := w.minimized != 0
-			w.eventMu.Unlock()
-			if changed && !minimized {
-				return PlatformEvent{
-					Type:   EventTypeResize,
-					Width:  newWidth,
-					Height: newHeight,
-				}
-			}
+			return p.handleConfigureNotify(w, e)
 		}
 
 	case *ClientMessageEvent:
@@ -1161,32 +1173,19 @@ func (p *Platform) handleMotionNotify(w *x11Window, e *MotionNotifyEvent) {
 	x, y := p.physicalToLogical(float64(e.EventX), float64(e.EventY))
 
 	w.eventMu.Lock()
-	cursorMode := w.cursorMode
+	locked := w.cursorMode == 1 && w.cursorGrabbed // a focus loss releases the grab
 	rawMotion := w.rawMotion
-	centerX := float64(w.cursorCenterX)
-	centerY := float64(w.cursorCenterY)
 	w.mouseX = x
 	w.mouseY = y
 	w.buttons = extractButtons(e.State)
 	w.modifiers = extractModifiers(e.State)
 	w.eventMu.Unlock()
 
-	// In locked mode, compute delta from center and warp back. The center
-	// is in physical pixels, like the event: compare there, then report the
-	// delta in logical units.
-	if cursorMode == 1 {
-		physDX := float64(e.EventX) - centerX
-		physDY := float64(e.EventY) - centerY
-
-		// Skip the warp-back event (delta=0)
+	if locked {
+		physDX, physDY := p.lockedMotion(w, e)
 		if physDX == 0 && physDY == 0 {
-			return
+			return // the warp back, not motion
 		}
-		deltaX, deltaY := p.physicalToLogical(physDX, physDY)
-
-		// Warp cursor back to center
-		_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0,
-			int16(centerX), int16(centerY))
 
 		// With raw motion, XI_RawMotion reports this movement (see
 		// handleXIRawMotion); the warp only keeps the pointer centered.
@@ -1194,7 +1193,8 @@ func (p *Platform) handleMotionNotify(w *x11Window, e *MotionNotifyEvent) {
 			return
 		}
 
-		// Emit event with relative deltas
+		// Emit event with relative deltas, in logical units.
+		deltaX, deltaY := p.physicalToLogical(float64(physDX), float64(physDY))
 		ev := w.createPointerEvent(gpucontext.PointerMove, gpucontext.ButtonNone, x, y, e.State)
 		ev.DeltaX = deltaX
 		ev.DeltaY = deltaY
@@ -1936,21 +1936,16 @@ func (w *x11Window) dispatchScrollEvent(ev gpucontext.ScrollEvent) {
 }
 
 // dispatchKeyEvent pushes a keyboard event to the event queue.
-func (w *x11Window) dispatchKeyEvent(key gpucontext.Key, mods gpucontext.Modifiers, pressed bool) {
+func (w *x11Window) dispatchKeyEvent(key gpucontext.Key, mods gpucontext.Modifiers, pressed bool, layoutText string) {
 	evType := EventTypeKeyDown
 	if !pressed {
 		evType = EventTypeKeyUp
 	}
-	w.queueEvent(PlatformEvent{Type: evType, Key: key, Mods: mods})
+	w.queueEvent(PlatformEvent{Type: evType, Key: key, Mods: mods, LayoutText: layoutText})
 }
 
 // handleKeyEvent processes a key press or release event.
 // X11 keycodes = evdev keycodes + 8.
-//
-// Text input uses xkbcommon when available (handles AltGr/Level3 correctly).
-// Falls back to manual KeycodeToKeysymGroup (no AltGr support) if xkbcommon is unavailable.
-// With xkbcommon, a dead key or the Compose key types nothing, and the key
-// completing its sequence types the sequence's text.
 func (p *Platform) handleKeyEvent(w *x11Window, keycode uint8, state uint16, pressed bool) {
 	mods := extractModifiers(state)
 
@@ -1958,17 +1953,8 @@ func (p *Platform) handleKeyEvent(w *x11Window, keycode uint8, state uint16, pre
 	w.modifiers = mods
 	w.eventMu.Unlock()
 
-	// X11 keycodes are evdev keycodes offset by 8. A key without a Key
-	// value (ABNT2 /?, some vendor keys) still types its text and still
-	// feeds Compose; it only has no KeyDown/KeyUp of its own.
-	if key := x11KeycodeToKey(keycode); key != gpucontext.KeyUnknown {
-		w.dispatchKeyEvent(key, mods, pressed)
-	}
 	// ISO_Level3_Shift (AltGr) sets Mod5 on standard XKB layouts.
 	level3 := state&x11ModMod5 != 0
-
-	// Evdev keycode for xkbcommon: X11 keycode - 8
-	evdevKey := uint32(keycode) - 8
 
 	// Text input uses the connected server's mapping for remote/compatibility
 	// servers, otherwise xkbcommon with the server mapping as fallback.
@@ -1979,50 +1965,83 @@ func (p *Platform) handleKeyEvent(w *x11Window, keycode uint8, state uint16, pre
 	preferServerKeymap := p.preferServerKeymap
 	p.mu.Unlock()
 
+	// X11 keycodes are evdev keycodes offset by 8. A key without a Key
+	// value (ABNT2 /?, some vendor keys) still types its text and still
+	// feeds Compose; it only has no KeyDown/KeyUp of its own.
+	if key := x11KeycodeToKey(keycode); key != gpucontext.KeyUnknown {
+		layoutText := ""
+		if pressed {
+			layoutText = layoutTextForKey(keycode, mods, level3, group, xkbState, keymap, preferServerKeymap)
+		}
+		w.dispatchKeyEvent(key, mods, pressed, layoutText)
+	}
+
 	if pressed {
-		// Dead keys and the Compose key: the key goes through xkbcommon's
-		// compose table first, with the keysym of the mapping its text comes from.
-		var keysym Keysym
-		if preferServerKeymap && keymap != nil {
-			keysym = keymap.KeycodeToKeysymGroup(keycode, mods&gpucontext.ModShift != 0, mods&gpucontext.ModCapsLock != 0, group)
-		}
-		if keysym == 0 || keysym == KeysymVoidSymbol {
-			keysym = Keysym(xkbState.KeyGetOneSym(evdevKey))
-		}
-		if dispatchComposedText(w, xkbState, keysym) {
-			return
-		}
+		typeKeyText(w, xkbState, keymap, keycode, mods, group, level3, preferServerKeymap)
+	}
+}
 
-		dispatched := false
+// typeKeyText queues the text a key press types, if any.
+//
+// Text input uses xkbcommon when available (handles AltGr/Level3 correctly).
+// Falls back to manual KeycodeToKeysymGroup (no AltGr support) if xkbcommon is unavailable.
+// With xkbcommon, a dead key or the Compose key types nothing, and the key
+// completing its sequence types the sequence's text.
+func typeKeyText(
+	w *x11Window,
+	xkbState *xkbcommon.Handle,
+	keymap *KeyboardMapping,
+	keycode uint8,
+	mods gpucontext.Modifiers,
+	group int,
+	level3 bool,
+	preferServerKeymap bool,
+) {
+	// Evdev keycode for xkbcommon: X11 keycode - 8
+	evdevKey := uint32(keycode) - 8
 
-		// Remote and compatibility X servers own the effective keymap. Consulting
-		// their wire-protocol mapping first avoids translating with an unrelated
-		// client-host layout.
-		if preferServerKeymap {
-			dispatched = dispatchServerKeymapText(w, keymap, keycode, mods, group, level3)
-		}
+	// Dead keys and the Compose key: the key goes through xkbcommon's
+	// compose table first, with the keysym of the mapping its text comes from.
+	var keysym Keysym
+	if preferServerKeymap && keymap != nil {
+		keysym = keymap.KeycodeToKeysymGroup(keycode, mods&gpucontext.ModShift != 0, mods&gpucontext.ModCapsLock != 0, group)
+	}
+	if keysym == 0 || keysym == KeysymVoidSymbol {
+		keysym = Keysym(xkbState.KeyGetOneSym(evdevKey))
+	}
+	if dispatchComposedText(w, xkbState, keysym) {
+		return
+	}
 
-		// Primary: xkbcommon (handles AltGr/Level3 and all layouts correctly).
-		// State is synced via UpdateMask from XkbStateNotify events (winit pattern).
-		// Do NOT call UpdateKey here — winit never does on X11.
-		if !dispatched && xkbState != nil && xkbState.Ready() {
-			s := xkbState.KeyGetUtf8(evdevKey)
-			if s != "" {
-				for _, r := range s {
-					if IsTextRune(r) {
-						w.queueEvent(PlatformEvent{Type: EventTypeChar, Char: r})
-						dispatched = true
-					}
+	dispatched := false
+
+	// Remote and compatibility X servers own the effective keymap. Consulting
+	// their wire-protocol mapping first avoids translating with an unrelated
+	// client-host layout.
+	if preferServerKeymap {
+		dispatched = dispatchServerKeymapText(w, keymap, keycode, mods, group, level3)
+	}
+
+	// Primary: xkbcommon (handles AltGr/Level3 and all layouts correctly).
+	// State is synced via UpdateMask from XkbStateNotify events (winit pattern).
+	// Do NOT call UpdateKey here — winit never does on X11.
+	if !dispatched && xkbState != nil && xkbState.Ready() {
+		s := xkbState.KeyGetUtf8(evdevKey)
+		if s != "" {
+			for _, r := range s {
+				if IsTextRune(r) {
+					w.queueEvent(PlatformEvent{Type: EventTypeChar, Char: r})
+					dispatched = true
 				}
 			}
 		}
+	}
 
-		// Fallback: manual lookup with group-aware keysym resolution.
-		// Covers cases where xkb_keymap_new_from_names(NULL) doesn't include
-		// the user's configured layouts (e.g., Russian via desktop settings).
-		if !dispatched {
-			dispatchServerKeymapText(w, keymap, keycode, mods, group, level3)
-		}
+	// Fallback: manual lookup with group-aware keysym resolution.
+	// Covers cases where xkb_keymap_new_from_names(NULL) doesn't include
+	// the user's configured layouts (e.g., Russian via desktop settings).
+	if !dispatched {
+		dispatchServerKeymapText(w, keymap, keycode, mods, group, level3)
 	}
 }
 
@@ -2057,6 +2076,42 @@ func (p *Platform) noteEventTime(event Event) {
 // are not.
 func IsTextRune(r rune) bool {
 	return r >= 0x20 && (r < 0x7f || r >= 0xa0)
+}
+
+// layoutTextForKey answers LayoutText for a pressed key: the text the active
+// layout prints with Shift, Caps Lock and level 3 (AltGr) applied and Ctrl,
+// Alt and Meta not applied. The xkb state answers its untransformed layout
+// keysyms (KeyGetLayoutText): xkb_state_key_get_utf8 applies the Control
+// keysym transformation (Ctrl+A becomes 0x01), which a shortcut description
+// must not. A dead key with spacing text answers it through its keysym;
+// control text the layout assigns (Return "\r", Tab "\t", Escape "\x1b") is
+// kept. The core-keymap fallback has no level-3 columns, so an AltGr press
+// there answers "" rather than base or shifted text known to be wrong.
+func layoutTextForKey(keycode uint8, mods gpucontext.Modifiers, altGr bool, group int, xkbState *xkbcommon.Handle, keymap *KeyboardMapping, preferServerKeymap bool) string {
+	evdevKey := uint32(keycode) - 8
+	if preferServerKeymap && keymap != nil {
+		if altGr {
+			return ""
+		}
+		sym := keymap.KeycodeToKeysymGroup(keycode, mods&gpucontext.ModShift != 0, mods&gpucontext.ModCapsLock != 0, group)
+		return LayoutTextFromKeysym(sym)
+	}
+	if xkbState != nil && xkbState.Ready() {
+		if s := xkbState.KeyGetLayoutText(evdevKey); s != "" {
+			return s
+		}
+		if sym := Keysym(xkbState.KeyGetOneSym(evdevKey)); sym != 0 {
+			return LayoutTextFromKeysym(sym)
+		}
+	}
+	if keymap != nil {
+		if altGr {
+			return ""
+		}
+		sym := keymap.KeycodeToKeysymGroup(keycode, mods&gpucontext.ModShift != 0, mods&gpucontext.ModCapsLock != 0, group)
+		return LayoutTextFromKeysym(sym)
+	}
+	return ""
 }
 
 // dispatchComposedText feeds a pressed key's keysym to xkbcommon's compose
@@ -2782,10 +2837,6 @@ func (p *Platform) SetCursorMode(mode int) {
 			w.savedMouseY = w.mouseY
 		}
 
-		// Compute window center
-		w.cursorCenterX = int16(w.width / 2)
-		w.cursorCenterY = int16(w.height / 2)
-
 		// Create invisible cursor if not already created (process-level resource)
 		if p.blankCursorID == 0 {
 			p.createBlankCursor(w)
@@ -2794,27 +2845,26 @@ func (p *Platform) SetCursorMode(mode int) {
 		// Grab pointer with invisible cursor, confined to our window
 		p.grabLockedPointer(w, !wantsRawMotion(p.rawMouseMotion, p.xi != nil, mode, true))
 
-		// Warp to center
-		_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0, w.cursorCenterX, w.cursorCenterY)
+		p.centerLockedPointer(w)
 
 	case 2: // Confined
 		// Grab pointer with normal cursor, confined to window
 		grabMask := uint16(EventMaskPointerMotion | EventMaskButtonPress | EventMaskButtonRelease)
 		_, _ = p.conn.GrabPointer(true, w.window, grabMask,
 			GrabModeAsync, GrabModeAsync, w.window, 0, 0)
-		w.cursorGrabbed = true
+		w.setGrabbed(true)
 
 		// Restore cursor position if coming from locked mode
 		if oldMode == 1 {
 			sx, sy := p.logicalToPhysical(w.savedMouseX, w.savedMouseY)
-			_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0, int16(sx), int16(sy))
+			_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0, int16(math.Round(sx)), int16(math.Round(sy)))
 		}
 
 	default: // Normal (0)
 		// Release pointer grab
 		if w.cursorGrabbed {
 			_ = p.conn.UngrabPointer(0)
-			w.cursorGrabbed = false
+			w.setGrabbed(false)
 		}
 
 		// Restore cursor (revert to normal)
@@ -2823,7 +2873,7 @@ func (p *Platform) SetCursorMode(mode int) {
 		// Restore mouse position if coming from locked mode
 		if oldMode == 1 {
 			sx, sy := p.logicalToPhysical(w.savedMouseX, w.savedMouseY)
-			_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0, int16(sx), int16(sy))
+			_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0, int16(math.Round(sx)), int16(math.Round(sy)))
 		}
 	}
 }
@@ -2858,6 +2908,35 @@ func (p *Platform) handleFocusIn(w *x11Window) {
 	}
 }
 
+// handleConfigureNotify takes the new size of w, and starts a pointer lock
+// over: the window changed or moved under the pointer.
+func (p *Platform) handleConfigureNotify(w *x11Window, e *ConfigureNotifyEvent) PlatformEvent {
+	newWidth, newHeight := int(e.Width), int(e.Height)
+	w.eventMu.Lock()
+	changed := newWidth != w.width || newHeight != w.height
+	w.width, w.height = newWidth, newHeight
+	// A minimized window reports 0x0; the restore reports the size.
+	minimized := w.minimized != 0
+	locked := w.cursorMode == 1 && w.cursorGrabbed
+	w.eventMu.Unlock()
+
+	if locked {
+		p.centerLockedPointer(w)
+	}
+	if !changed || minimized {
+		return PlatformEvent{Type: EventTypeNone}
+	}
+	return PlatformEvent{Type: EventTypeResize, Width: newWidth, Height: newHeight}
+}
+
+// setGrabbed notes whether the pointer grab is active. Must be called with
+// Platform.mu held.
+func (w *x11Window) setGrabbed(on bool) {
+	w.eventMu.Lock()
+	w.cursorGrabbed = on
+	w.eventMu.Unlock()
+}
+
 // handleFocusOut releases cursor grab when window loses focus.
 func (p *Platform) handleFocusOut(w *x11Window) {
 	p.mu.Lock()
@@ -2865,7 +2944,7 @@ func (p *Platform) handleFocusOut(w *x11Window) {
 
 	if w.cursorGrabbed && p.conn != nil {
 		_ = p.conn.UngrabPointer(0)
-		w.cursorGrabbed = false
+		w.setGrabbed(false)
 	}
 	p.syncRawMotion(w)
 }
@@ -2916,7 +2995,7 @@ func (p *Platform) grabLockedPointer(w *x11Window, ownerEvents bool) {
 	grabMask := uint16(EventMaskPointerMotion | EventMaskButtonPress | EventMaskButtonRelease)
 	_, _ = p.conn.GrabPointer(ownerEvents, w.window, grabMask,
 		GrabModeAsync, GrabModeAsync, w.window, p.blankCursorID, 0)
-	w.cursorGrabbed = true
+	w.setGrabbed(true)
 	w.grabOwnerEvents = ownerEvents
 }
 

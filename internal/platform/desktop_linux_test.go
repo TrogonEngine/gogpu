@@ -102,7 +102,7 @@ func TestDetectHighContrast(t *testing.T) {
 	}
 }
 
-func TestDetectFontScale(t *testing.T) {
+func TestEnvFontScale(t *testing.T) {
 	tests := []struct {
 		name    string
 		envVars map[string]string
@@ -128,6 +128,11 @@ func TestDetectFontScale(t *testing.T) {
 			envVars: map[string]string{"GDK_DPI_SCALE": "0"},
 			want:    1.0,
 		},
+		{
+			name:    "GDK_DPI_SCALE is not a number",
+			envVars: map[string]string{"GDK_DPI_SCALE": "NaN"},
+			want:    1.0,
+		},
 	}
 
 	for _, tt := range tests {
@@ -140,9 +145,9 @@ func TestDetectFontScale(t *testing.T) {
 				os.Setenv(k, v)
 			}
 
-			got := detectFontScale()
-			if got != tt.want {
-				t.Errorf("detectFontScale() = %v, want %v", got, tt.want)
+			got, ok := envFontScale()
+			if got != tt.want || ok != (tt.want != 1) {
+				t.Errorf("envFontScale() = %v, %v, want %v", got, ok, tt.want)
 			}
 		})
 	}

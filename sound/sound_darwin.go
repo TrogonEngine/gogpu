@@ -5,11 +5,12 @@ package sound
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"unsafe"
 
-	"github.com/go-webgpu/goffi/ffi"
-	"github.com/go-webgpu/goffi/types"
+	"github.com/trogonengine/goffi/ffi"
+	"github.com/trogonengine/goffi/types"
 )
 
 const darwinSoundTink = "Tink"
@@ -63,12 +64,24 @@ var nsSoundRT struct {
 	// Pre-registered selectors
 	selSoundNamed uintptr
 	selPlay       uintptr
+	selIsPlaying  uintptr
+	selRelease    uintptr
+
+	poolPush unsafe.Pointer // objc_autoreleasePoolPush
+	poolPop  unsafe.Pointer // objc_autoreleasePoolPop
 
 	// Reusable call interfaces
-	cif2 *types.CallInterface // 2 args: self, _cmd
-	cif3 *types.CallInterface // 3 args: self, _cmd, arg1
+	cif2     *types.CallInterface // 2 args: self, _cmd
+	cif3     *types.CallInterface // 3 args: self, _cmd, arg1
+	cifBool2 *types.CallInterface // 2 args: self, _cmd -> BOOL
+	cifPush  *types.CallInterface // no args -> pointer
+	cifPop   *types.CallInterface // 1 arg: pool -> void
 
 	mu sync.Mutex // protects CIF usage (not concurrency-safe)
+
+	// held are the sounds PlayFile allocated and that may still be playing.
+	// Each holds the +1 reference from alloc/init until playback ends.
+	held []uintptr
 }
 
 func initNSSound() error {
@@ -107,6 +120,15 @@ func loadNSSound() error {
 		return fmt.Errorf("sound: sel_registerName not found: %w", err)
 	}
 
+	nsSoundRT.poolPush, err = ffi.GetSymbol(nsSoundRT.libobjc, "objc_autoreleasePoolPush")
+	if err != nil {
+		return fmt.Errorf("sound: objc_autoreleasePoolPush not found: %w", err)
+	}
+	nsSoundRT.poolPop, err = ffi.GetSymbol(nsSoundRT.libobjc, "objc_autoreleasePoolPop")
+	if err != nil {
+		return fmt.Errorf("sound: objc_autoreleasePoolPop not found: %w", err)
+	}
+
 	// Prepare call interfaces
 
 	// cif2: 2 args (self, _cmd) -> returns pointer
@@ -140,6 +162,27 @@ func loadNSSound() error {
 		return fmt.Errorf("sound: failed to prepare cif3: %w", err)
 	}
 
+	nsSoundRT.cifBool2 = &types.CallInterface{}
+	if err = ffi.PrepareCallInterface(nsSoundRT.cifBool2, types.DefaultCall,
+		types.UInt8TypeDescriptor,
+		[]*types.TypeDescriptor{types.PointerTypeDescriptor, types.PointerTypeDescriptor},
+	); err != nil {
+		return fmt.Errorf("sound: failed to prepare cifBool2: %w", err)
+	}
+	nsSoundRT.cifPush = &types.CallInterface{}
+	if err = ffi.PrepareCallInterface(nsSoundRT.cifPush, types.DefaultCall,
+		types.PointerTypeDescriptor, nil,
+	); err != nil {
+		return fmt.Errorf("sound: failed to prepare pool push CIF: %w", err)
+	}
+	nsSoundRT.cifPop = &types.CallInterface{}
+	if err = ffi.PrepareCallInterface(nsSoundRT.cifPop, types.DefaultCall,
+		types.VoidTypeDescriptor,
+		[]*types.TypeDescriptor{types.PointerTypeDescriptor},
+	); err != nil {
+		return fmt.Errorf("sound: failed to prepare pool pop CIF: %w", err)
+	}
+
 	// Register selectors
 	nsSoundRT.selSoundNamed, err = darwinRegisterSel("soundNamed:")
 	if err != nil {
@@ -149,8 +192,53 @@ func loadNSSound() error {
 	if err != nil {
 		return err
 	}
+	nsSoundRT.selIsPlaying, err = darwinRegisterSel("isPlaying")
+	if err != nil {
+		return err
+	}
+	nsSoundRT.selRelease, err = darwinRegisterSel("release")
+	if err != nil {
+		return err
+	}
 
 	return nil
+}
+
+// withAutoreleasePool runs fn inside an autorelease pool. Sounds are played
+// from arbitrary goroutines, whose threads have no pool, so the autoreleased
+// strings and sounds fn creates would otherwise never be freed. The goroutine
+// stays on one thread between push and pop, as the pool is per thread.
+func withAutoreleasePool(fn func()) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	var pool uintptr
+	if _, err := ffi.CallFunction(nsSoundRT.cifPush, nsSoundRT.poolPush,
+		unsafe.Pointer(&pool), nil); err != nil || pool == 0 {
+		fn()
+		return
+	}
+	defer func() {
+		_, _ = ffi.CallFunction(nsSoundRT.cifPop, nsSoundRT.poolPop, nil,
+			[]unsafe.Pointer{unsafe.Pointer(&pool)})
+	}()
+	fn()
+}
+
+// darwinSendBool sends a selector that returns BOOL. Caller holds nsSoundRT.mu.
+func darwinSendBool(obj, sel uintptr) bool {
+	var r uint8
+	if _, err := ffi.CallFunction(nsSoundRT.cifBool2, nsSoundRT.objcMsgSend, unsafe.Pointer(&r),
+		[]unsafe.Pointer{unsafe.Pointer(&obj), unsafe.Pointer(&sel)}); err != nil {
+		return false
+	}
+	return r != 0
+}
+
+// darwinRelease sends release. Caller holds nsSoundRT.mu.
+func darwinRelease(obj uintptr) {
+	_, _ = ffi.CallFunction(nsSoundRT.cif2, nsSoundRT.objcMsgSend, nil,
+		[]unsafe.Pointer{unsafe.Pointer(&obj), unsafe.Pointer(&nsSoundRT.selRelease)})
 }
 
 // darwinRegisterSel registers an Objective-C selector by name.
@@ -242,7 +330,10 @@ func platformPlay(s SystemSound) {
 	if err := initNSSound(); err != nil {
 		return
 	}
+	withAutoreleasePool(func() { playNamed(s) })
+}
 
+func playNamed(s SystemSound) {
 	name := darwinSoundName(s)
 	nsStr, err := darwinCreateNSString(name)
 	if err != nil {
@@ -283,7 +374,12 @@ func platformPlayFile(path string) error {
 	if err := initNSSound(); err != nil {
 		return fmt.Errorf("sound: NSSound init failed: %w", err)
 	}
+	var err error
+	withAutoreleasePool(func() { err = playFile(path) })
+	return err
+}
 
+func playFile(path string) error {
 	nsStr, err := darwinCreateNSString(path)
 	if err != nil {
 		return fmt.Errorf("sound: failed to create NSString for path: %w", err)
@@ -358,14 +454,17 @@ func platformPlayFile(path string) error {
 		return fmt.Errorf("sound: NSSound initWithContentsOfFile failed for %q", path)
 	}
 
-	// [sound play]
+	// [sound play]. The sound was allocated here, so this side owns a
+	// reference: keep it while the sound plays and release it afterwards.
 	nsSoundRT.mu.Lock()
-	_, _ = ffi.CallFunction(nsSoundRT.cif2, nsSoundRT.objcMsgSend, nil,
-		[]unsafe.Pointer{
-			unsafe.Pointer(&initResult),
-			unsafe.Pointer(&nsSoundRT.selPlay),
-		})
-	nsSoundRT.mu.Unlock()
-
+	defer nsSoundRT.mu.Unlock()
+	nsSoundRT.held = releaseFinished(nsSoundRT.held,
+		func(s uintptr) bool { return darwinSendBool(s, nsSoundRT.selIsPlaying) },
+		darwinRelease)
+	if !darwinSendBool(initResult, nsSoundRT.selPlay) {
+		darwinRelease(initResult)
+		return fmt.Errorf("sound: NSSound could not play %q", path)
+	}
+	nsSoundRT.held = append(nsSoundRT.held, initResult)
 	return nil
 }

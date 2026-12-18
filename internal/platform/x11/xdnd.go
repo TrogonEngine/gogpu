@@ -7,7 +7,8 @@
 //
 // Protocol flow (target perspective):
 //  1. Source sends XdndEnter → we store source window and supported MIME types
-//  2. Source sends XdndPosition → we reply with XdndStatus (accept/reject)
+//  2. Source sends XdndPosition → we reply with XdndStatus (accept/reject);
+//     the first one queues EventTypeDragEnter, later ones EventTypeDragMove
 //  3. Source sends XdndDrop → we request data via ConvertSelection
 //  4. We receive SelectionNotify → parse file:// URIs → queue EventTypeDragDrop
 //  5. We send XdndFinished to source
@@ -17,7 +18,6 @@ package x11
 
 import (
 	"encoding/binary"
-	"log/slog"
 	"net/url"
 	"strings"
 	"time"
@@ -53,14 +53,35 @@ type xdndAtoms struct {
 	TextURIList Atom
 }
 
+// xdndConn is the part of the X11 connection the XDND target uses. It is
+// *Connection in production; tests substitute a fake.
+type xdndConn interface {
+	RootWindow() ResourceID
+	TranslateCoordinates(src, dst ResourceID, srcX, srcY int16) (ResourceID, int16, int16, error)
+	SendClientMessageDirect(window, target ResourceID, msgType Atom, data0, data1, data2, data3, data4 uint32) error
+	Flush() error
+	ConvertSelection(requestor ResourceID, selection, target, property Atom, timestamp Timestamp) error
+	PollEventTimeout(timeout time.Duration) (Event, error)
+	GetProperty(window ResourceID, property, reqType Atom, longOffset, longLength uint32, deleteAfter bool) ([]byte, Atom, uint8, error)
+}
+
+// xdndIO returns the connection the XDND target talks to.
+func (p *Platform) xdndIO() xdndConn {
+	if p.xdndTestConn != nil {
+		return p.xdndTestConn
+	}
+	return p.conn
+}
+
 // xdndState tracks per-window XDND drag session state.
 type xdndState struct {
 	sourceWindow ResourceID // source window that initiated the drag
 	version      uint32     // XDND protocol version of source
 	hasURIList   bool       // source supports text/uri-list
-	lastX        float64    // last position (physical pixels)
-	lastY        float64    // last position (physical pixels)
+	lastX        float64    // last position (window-local, logical DIP)
+	lastY        float64    // last position (window-local, logical DIP)
 	dropPending  bool       // waiting for SelectionNotify after XdndDrop
+	entered      bool       // the App was sent EventTypeDragEnter for this drag
 }
 
 // internXdndAtoms interns all XDND atoms.
@@ -167,10 +188,11 @@ func (p *Platform) handleXdndClientMessage(w *x11Window, e *ClientMessageEvent) 
 // data[0] = source window, data[1] = version (bits 24-31) | more-types flag (bit 0),
 // data[2-4] = first 3 MIME type atoms (or 0 if more-types flag is set).
 func (p *Platform) handleXdndEnter(w *x11Window, data [5]uint32) PlatformEvent {
-	w.xdndState.sourceWindow = ResourceID(data[0])
-	w.xdndState.version = (data[1] >> 24) & 0xFF
-	w.xdndState.hasURIList = false
-	w.xdndState.dropPending = false
+	// A new drag: nothing of a previous one carries over.
+	w.xdndState = xdndState{
+		sourceWindow: ResourceID(data[0]),
+		version:      (data[1] >> 24) & 0xFF,
+	}
 
 	moreTypes := (data[1] & 1) != 0
 
@@ -187,39 +209,35 @@ func (p *Platform) handleXdndEnter(w *x11Window, data [5]uint32) PlatformEvent {
 		}
 	}
 
-	return PlatformEvent{
-		Type:  EventTypeDragEnter,
-		DragX: w.xdndState.lastX,
-		DragY: w.xdndState.lastY,
-	}
+	// XdndEnter carries no position: the App sees the drag enter with the
+	// first XdndPosition.
+	return PlatformEvent{Type: EventTypeNone}
 }
 
 // handleXdndPosition processes the XdndPosition message and sends XdndStatus reply.
 // data[0] = source window, data[2] = position (x<<16 | y),
 // data[3] = timestamp, data[4] = action atom.
 func (p *Platform) handleXdndPosition(w *x11Window, data [5]uint32) PlatformEvent {
-	x := float64(data[2] >> 16)
-	y := float64(data[2] & 0xFFFF)
-
-	// Convert root coordinates to window-local using TranslateCoordinates.
-	// GetGeometry returns parent-relative coords which are wrong for reparented
-	// windows (all WM-managed). Qt6 uses xcb_translate_coordinates (qxcbdrag.cpp:282).
-	if w.window != 0 {
-		_, dstX, dstY, err := p.conn.TranslateCoordinates(
-			p.conn.RootWindow(), w.window, int16(data[2]>>16), int16(data[2]&0xFFFF))
-		if err == nil {
-			x = float64(dstX)
-			y = float64(dstY)
-		}
-	}
-
+	x, y := p.xdndWindowPosition(w, data[2])
 	w.xdndState.lastX = x
 	w.xdndState.lastY = y
 
 	// Send XdndStatus: accept if we support the type, reject otherwise.
 	accept := w.xdndState.hasURIList
 	p.sendXdndStatus(w, accept)
+	if !accept {
+		// Nothing we can take: the App does not see this drag at all.
+		return PlatformEvent{Type: EventTypeNone}
+	}
 
+	if !w.xdndState.entered {
+		w.xdndState.entered = true
+		return PlatformEvent{
+			Type:  EventTypeDragEnter,
+			DragX: x,
+			DragY: y,
+		}
+	}
 	return PlatformEvent{
 		Type:  EventTypeDragMove,
 		DragX: x,
@@ -227,12 +245,34 @@ func (p *Platform) handleXdndPosition(w *x11Window, data [5]uint32) PlatformEven
 	}
 }
 
+// xdndWindowPosition converts an XdndPosition's packed root position
+// (x<<16 | y, physical pixels) to window-local logical DIP, the units of
+// pointer events.
+func (p *Platform) xdndWindowPosition(w *x11Window, packed uint32) (float64, float64) {
+	rootX, rootY := int16(packed>>16), int16(packed&0xFFFF)
+	x, y := float64(rootX), float64(rootY)
+
+	// Convert root coordinates to window-local using TranslateCoordinates.
+	// GetGeometry returns parent-relative coords which are wrong for reparented
+	// windows (all WM-managed). Qt6 uses xcb_translate_coordinates (qxcbdrag.cpp:282).
+	if w.window != 0 {
+		_, dstX, dstY, err := p.xdndIO().TranslateCoordinates(p.xdndIO().RootWindow(), w.window, rootX, rootY)
+		if err == nil {
+			x = float64(dstX)
+			y = float64(dstY)
+		}
+	}
+	return p.physicalToLogical(x, y)
+}
+
 // handleXdndDrop processes the XdndDrop message.
 // Requests the selection data via ConvertSelection.
 // data[0] = source window, data[2] = timestamp.
 func (p *Platform) handleXdndDrop(w *x11Window, data [5]uint32) PlatformEvent {
 	if !w.xdndState.hasURIList {
+		// The App never saw this drag, so there is nothing to end for it.
 		p.sendXdndFinished(w, false)
+		w.xdndState = xdndState{}
 		return PlatformEvent{Type: EventTypeNone}
 	}
 
@@ -240,21 +280,19 @@ func (p *Platform) handleXdndDrop(w *x11Window, data [5]uint32) PlatformEvent {
 
 	// Request the drag data via the selection mechanism.
 	timestamp := Timestamp(data[2])
-	if err := p.conn.ConvertSelection(
+	if err := p.xdndIO().ConvertSelection(
 		w.window,
 		p.xdnd.Selection,
 		p.xdnd.TextURIList,
 		p.xdnd.Selection, // use XdndSelection as property
 		timestamp,
 	); err != nil {
-		slog.Warn("xdnd: ConvertSelection failed", "err", err)
-		w.xdndState.dropPending = false
-		p.sendXdndFinished(w, false)
-		return PlatformEvent{Type: EventTypeNone}
+		logger().Warn("xdnd: ConvertSelection failed", "err", err)
+		return p.endXdndWithoutDrop(w)
 	}
 
-	if err := p.conn.Flush(); err != nil {
-		slog.Warn("xdnd: flush after ConvertSelection failed", "err", err)
+	if err := p.xdndIO().Flush(); err != nil {
+		logger().Warn("xdnd: flush after ConvertSelection failed", "err", err)
 	}
 
 	// The actual data arrives via SelectionNotify — we handle it there.
@@ -264,30 +302,50 @@ func (p *Platform) handleXdndDrop(w *x11Window, data [5]uint32) PlatformEvent {
 
 // handleXdndLeave processes the XdndLeave message.
 func (p *Platform) handleXdndLeave(w *x11Window) PlatformEvent {
+	seen := w.xdndState.entered
 	w.xdndState = xdndState{} // reset
+	if !seen {
+		return PlatformEvent{Type: EventTypeNone}
+	}
 	return PlatformEvent{Type: EventTypeDragLeave}
 }
 
+// endXdndWithoutDrop ends a drop that could not deliver any paths: it tells
+// the source the drop was refused (XdndFinished, as the protocol requires),
+// resets the drag, and reports a leave so the App sees the drag it entered end.
+func (p *Platform) endXdndWithoutDrop(w *x11Window) PlatformEvent {
+	p.sendXdndFinished(w, false)
+	seen := w.xdndState.entered
+	w.xdndState = xdndState{}
+	if !seen {
+		return PlatformEvent{Type: EventTypeNone}
+	}
+	return PlatformEvent{Type: EventTypeDragLeave}
+}
+
+// xdndSelectionTimeout bounds how long a drop waits for the source's data.
+var xdndSelectionTimeout = 2 * time.Second
+
 // waitForXdndSelectionNotify pumps events until SelectionNotify arrives for
-// the XDND selection, or until a 2-second timeout. Late-arriving XdndPosition
+// the XDND selection, or until a 2-second timeout. A timeout or a broken
+// connection ends the drag with a leave. Late-arriving XdndPosition
 // events are processed here — TCP batching can cause them to arrive after
 // XdndDrop but before SelectionNotify, and discarding them leaves the drop
 // position at 0,0 (#431, @unxed).
 func (p *Platform) waitForXdndSelectionNotify(w *x11Window) PlatformEvent {
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(xdndSelectionTimeout)
 	for {
 		if time.Now().After(deadline) {
-			slog.Warn("xdnd: SelectionNotify timeout")
-			w.xdndState.dropPending = false
-			p.sendXdndFinished(w, false)
-			return PlatformEvent{Type: EventTypeNone}
+			logger().Warn("xdnd: SelectionNotify timeout")
+			return p.endXdndWithoutDrop(w)
 		}
 
-		event, err := p.conn.PollEventTimeout(50 * time.Millisecond)
+		event, err := p.xdndIO().PollEventTimeout(50 * time.Millisecond)
 		if err != nil {
-			// The connection is gone; PollEvents reports it next.
-			w.xdndState.dropPending = false
-			return PlatformEvent{Type: EventTypeNone}
+			// The connection is gone; PollEvents reports it next. The
+			// XdndFinished below fails harmlessly, the drag still ends.
+			logger().Warn("xdnd: connection error while waiting for SelectionNotify", "err", err)
+			return p.endXdndWithoutDrop(w)
 		}
 		if event == nil {
 			continue
@@ -305,17 +363,7 @@ func (p *Platform) waitForXdndSelectionNotify(w *x11Window) PlatformEvent {
 			case p.xdnd != nil && e.Type == p.xdnd.Position:
 				// Update position only — do NOT send XdndStatus after drop
 				// (spec does not allow target to answer positions post-drop).
-				data := e.Data32()
-				x := float64(data[2] >> 16)
-				y := float64(data[2] & 0xFFFF)
-				if w.window != 0 {
-					_, dstX, dstY, err := p.conn.TranslateCoordinates(
-						p.conn.RootWindow(), w.window, int16(data[2]>>16), int16(data[2]&0xFFFF))
-					if err == nil {
-						x = float64(dstX)
-						y = float64(dstY)
-					}
-				}
+				x, y := p.xdndWindowPosition(w, e.Data32()[2])
 				w.xdndState.lastX = x
 				w.xdndState.lastY = y
 			case p.isXdndMessage(e):
@@ -352,20 +400,15 @@ func (p *Platform) queueUnrelatedEvent(event Event) {
 }
 
 // processXdndSelectionNotify reads the dropped file paths from the selection
-// property, parses the text/uri-list, and returns the drop event.
+// property, parses the text/uri-list, and returns the drop event. When there
+// are no paths to deliver it ends the drag with a leave instead.
 func (p *Platform) processXdndSelectionNotify(w *x11Window, notify *SelectionNotifyEvent) PlatformEvent {
-	defer func() {
-		w.xdndState.dropPending = false
-		w.xdndState = xdndState{} // reset for next drag
-	}()
-
 	if notify.Property == AtomNone {
-		p.sendXdndFinished(w, false)
-		return PlatformEvent{Type: EventTypeNone}
+		return p.endXdndWithoutDrop(w)
 	}
 
 	// Read the property data (text/uri-list)
-	data, _, _, err := p.conn.GetProperty(
+	data, _, _, err := p.xdndIO().GetProperty(
 		w.window,
 		notify.Property,
 		Atom(0),  // any type
@@ -373,24 +416,24 @@ func (p *Platform) processXdndSelectionNotify(w *x11Window, notify *SelectionNot
 		true, // delete after read
 	)
 	if err != nil {
-		slog.Warn("xdnd: GetProperty failed", "err", err)
-		p.sendXdndFinished(w, false)
-		return PlatformEvent{Type: EventTypeNone}
+		logger().Warn("xdnd: GetProperty failed", "err", err)
+		return p.endXdndWithoutDrop(w)
 	}
 
 	paths := parseURIList(string(data))
 	if len(paths) == 0 {
-		p.sendXdndFinished(w, false)
-		return PlatformEvent{Type: EventTypeNone}
+		return p.endXdndWithoutDrop(w)
 	}
 
 	p.sendXdndFinished(w, true)
+	x, y := w.xdndState.lastX, w.xdndState.lastY
+	w.xdndState = xdndState{} // reset for next drag
 
 	return PlatformEvent{
 		Type:      EventTypeDragDrop,
 		DragPaths: paths,
-		DragX:     w.xdndState.lastX,
-		DragY:     w.xdndState.lastY,
+		DragX:     x,
+		DragY:     y,
 	}
 }
 
@@ -408,7 +451,7 @@ func (p *Platform) sendXdndStatus(w *x11Window, accept bool) {
 		action = uint32(p.xdnd.ActionCopy)
 	}
 
-	if err := p.conn.SendClientMessageDirect(
+	if err := p.xdndIO().SendClientMessageDirect(
 		w.xdndState.sourceWindow, // target for SendEvent
 		w.xdndState.sourceWindow, // window field
 		p.xdnd.Status,
@@ -418,10 +461,10 @@ func (p *Platform) sendXdndStatus(w *x11Window, accept bool) {
 		0,                // data[3]: width, height of skip rectangle (unused)
 		action,           // data[4]: accepted action
 	); err != nil {
-		slog.Warn("xdnd: SendClientMessage (Status) failed", "err", err)
+		logger().Warn("xdnd: SendClientMessage (Status) failed", "err", err)
 	}
-	if err := p.conn.Flush(); err != nil {
-		slog.Warn("xdnd: flush after Status failed", "err", err)
+	if err := p.xdndIO().Flush(); err != nil {
+		logger().Warn("xdnd: flush after Status failed", "err", err)
 	}
 }
 
@@ -437,7 +480,7 @@ func (p *Platform) sendXdndFinished(w *x11Window, accepted bool) {
 		action = uint32(p.xdnd.ActionCopy)
 	}
 
-	if err := p.conn.SendClientMessageDirect(
+	if err := p.xdndIO().SendClientMessageDirect(
 		w.xdndState.sourceWindow,
 		w.xdndState.sourceWindow,
 		p.xdnd.Finished,
@@ -446,17 +489,17 @@ func (p *Platform) sendXdndFinished(w *x11Window, accepted bool) {
 		action,           // data[2]: accepted action
 		0, 0,
 	); err != nil {
-		slog.Warn("xdnd: SendClientMessage (Finished) failed", "err", err)
+		logger().Warn("xdnd: SendClientMessage (Finished) failed", "err", err)
 	}
-	if err := p.conn.Flush(); err != nil {
-		slog.Warn("xdnd: flush after Finished failed", "err", err)
+	if err := p.xdndIO().Flush(); err != nil {
+		logger().Warn("xdnd: flush after Finished failed", "err", err)
 	}
 }
 
 // checkXdndTypeList reads the XdndTypeList property from the source window
 // to check if text/uri-list is among the supported types.
 func (p *Platform) checkXdndTypeList(source ResourceID) bool {
-	data, _, _, err := p.conn.GetProperty(
+	data, _, _, err := p.xdndIO().GetProperty(
 		source,
 		p.xdnd.TypeList,
 		AtomAtom, // type = ATOM

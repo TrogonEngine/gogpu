@@ -1,13 +1,14 @@
 package gogpu
 
 import (
+	"errors"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/gogpu/gogpu/input"
-	"github.com/gogpu/gogpu/internal/platform"
 	"github.com/gogpu/gpucontext"
+	"github.com/trogonengine/platform/input"
+	"github.com/trogonengine/platform/internal/platform"
 )
 
 // queuedManager delivers a fixed list of events from PollEvents.
@@ -187,7 +188,11 @@ func TestMinimizedContinuousLoopWaits(t *testing.T) {
 func TestPlatformWindowConfigForwardsLimits(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.MinWidth, cfg.MinHeight, cfg.MaxWidth, cfg.MaxHeight = 1, 2, 3, 4
+	cfg.AppID = "io.example.App"
 	pc := platformWindowConfig(cfg, cfg.GraphicsAPI)
+	if pc.AppID != cfg.AppID {
+		t.Errorf("AppID = %q, want %q", pc.AppID, cfg.AppID)
+	}
 	if pc.MinWidth != 1 || pc.MinHeight != 2 || pc.MaxWidth != 3 || pc.MaxHeight != 4 {
 		t.Fatalf("limits not forwarded: %+v", pc)
 	}
@@ -242,11 +247,7 @@ func TestLostSurfaceIsRecreatedAndEscalates(t *testing.T) {
 	}
 }
 
-var errTestRecreate = errorString("test: surface rebuild failed")
-
-type errorString string
-
-func (e errorString) Error() string { return string(e) }
+var errTestRecreate = errors.New("test: surface rebuild failed")
 
 // failingWindowManager initializes but cannot create a window.
 type failingWindowManager struct {

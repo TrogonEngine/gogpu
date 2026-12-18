@@ -14,6 +14,7 @@ package thread
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -21,11 +22,16 @@ import (
 	"sync/atomic"
 )
 
+// ErrStopped is returned by Call and CallVoid when the thread was stopped
+// before f could run. f did not run.
+var ErrStopped = errors.New("thread: stopped")
+
 // Thread represents a dedicated OS thread for specific operations.
 // All function calls are serialized and executed on the same thread.
 type Thread struct {
 	funcs   chan func()
-	done    chan struct{}
+	done    chan struct{} // closed by Stop
+	exited  chan struct{} // closed by the worker after draining funcs
 	running atomic.Bool
 	goid    uint64 // ID of the goroutine that runs funcs, set before New returns
 }
@@ -54,8 +60,9 @@ func (t *Thread) onThread() bool {
 // The thread is locked to an OS thread (runtime.LockOSThread).
 func New() *Thread {
 	t := &Thread{
-		funcs: make(chan func(), 16), // Buffered for async calls
-		done:  make(chan struct{}),
+		funcs:  make(chan func(), 16), // Buffered for async calls
+		done:   make(chan struct{}),
+		exited: make(chan struct{}),
 	}
 	t.running.Store(true)
 
@@ -75,6 +82,7 @@ func New() *Thread {
 			case f := <-t.funcs:
 				f()
 			case <-t.done:
+				t.drain()
 				return
 			}
 		}
@@ -113,56 +121,98 @@ func rethrowPanic(r threadResult) {
 	panic(r.panic)
 }
 
-// Call executes f on the thread and waits for completion.
-// Returns the result from f. Any panic from f is re-panicked on the caller.
-func (t *Thread) Call(f func() any) any {
-	if !t.running.Load() {
-		return nil
+// drain runs every func already queued when Stop fired, then marks the
+// worker as exited. Callers still waiting on a func that never got queued
+// see exited and return ErrStopped.
+func (t *Thread) drain() {
+	defer close(t.exited)
+	for {
+		select {
+		case f := <-t.funcs:
+			f()
+		default:
+			return
+		}
 	}
+}
+
+// submit queues wrapped and waits for its result. It returns ErrStopped if
+// the thread stops before wrapped runs.
+//
+// Called from the thread's own goroutine, wrapped runs inline: queuing it
+// would wait on the very loop that is executing the caller. That holds
+// during the drain after Stop as well.
+func (t *Thread) submit(wrapped func(chan<- threadResult)) (threadResult, error) {
+	res := make(chan threadResult, 1)
 	if t.onThread() {
-		return f()
+		wrapped(res)
+		return <-res, nil
+	}
+	if !t.running.Load() {
+		return threadResult{}, ErrStopped
 	}
 
-	done := make(chan threadResult, 1)
-	t.funcs <- func() {
+	select {
+	case t.funcs <- func() { wrapped(res) }:
+	case <-t.done:
+		return threadResult{}, ErrStopped
+	}
+
+	select {
+	case r := <-res:
+		return r, nil
+	case <-t.exited:
+		// The worker drains funcs before closing exited, so a result
+		// produced during the drain is already in res.
+		select {
+		case r := <-res:
+			return r, nil
+		default:
+			return threadResult{}, ErrStopped
+		}
+	}
+}
+
+// Call executes f on the thread and waits for completion.
+// Returns the result from f. Any panic from f is re-panicked on the caller.
+// Returns ErrStopped, without running f, if the thread is stopped.
+func (t *Thread) Call(f func() any) (any, error) {
+	r, err := t.submit(func(res chan<- threadResult) {
 		var r threadResult
 		func() {
 			defer recoverResult(&r)
 			r.val = f()
 		}()
-		done <- r
+		res <- r
+	})
+	if err != nil {
+		return nil, err
 	}
-	r := <-done
 	rethrowPanic(r)
-	return r.val
+	return r.val, nil
 }
 
 // CallVoid executes f on the thread and waits for completion.
 // Any panic from f is re-panicked on the caller.
-func (t *Thread) CallVoid(f func()) {
-	if !t.running.Load() {
-		return
-	}
-	if t.onThread() {
-		f()
-		return
-	}
-
-	done := make(chan threadResult, 1)
-	t.funcs <- func() {
+// Returns ErrStopped, without running f, if the thread is stopped.
+func (t *Thread) CallVoid(f func()) error {
+	r, err := t.submit(func(res chan<- threadResult) {
 		var r threadResult
 		func() {
 			defer recoverResult(&r)
 			f()
 		}()
-		done <- r
+		res <- r
+	})
+	if err != nil {
+		return err
 	}
-	r := <-done
 	rethrowPanic(r)
+	return nil
 }
 
 // CallAsync executes f on the thread without waiting.
-// Use for fire-and-forget operations.
+// Use for fire-and-forget operations. After Stop, f is dropped.
 func (t *Thread) CallAsync(f func()) {
 	if !t.running.Load() {
 		return
@@ -170,13 +220,15 @@ func (t *Thread) CallAsync(f func()) {
 
 	select {
 	case t.funcs <- f:
+	case <-t.done:
 	default:
 		// Channel full - execute synchronously to avoid deadlock
-		t.CallVoid(f)
+		_ = t.CallVoid(f)
 	}
 }
 
-// Stop stops the thread.
+// Stop stops the thread. Funcs already queued still run before the worker
+// exits; Stop does not wait for them.
 func (t *Thread) Stop() {
 	if t.running.Swap(false) {
 		close(t.done)

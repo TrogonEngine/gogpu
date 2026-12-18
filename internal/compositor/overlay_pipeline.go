@@ -4,11 +4,10 @@ import (
 	"encoding/binary"
 	"fmt"
 	"image"
-	"log/slog"
 	"math"
 
 	"github.com/gogpu/gputypes"
-	"github.com/gogpu/wgpu"
+	wgpu "github.com/trogonengine/gpu"
 )
 
 // OverlayUniformSize is the uniform buffer size (vec2<f32> + padding = 16 bytes).
@@ -48,32 +47,106 @@ func InitOverlayPipeline(
 	}
 
 	p := &OverlayPipeline{}
-	var err error
+	if err := p.init(device, surfaceFormat, label, shaderSource); err != nil {
+		// Release whatever was created before the failure.
+		p.Destroy()
+		return nil, err
+	}
+	p.uniformData = make([]byte, OverlayUniformSize)
+	p.Inited = true
+	return p, nil
+}
 
+func (p *OverlayPipeline) init(
+	device *wgpu.Device,
+	surfaceFormat gputypes.TextureFormat,
+	label string,
+	shaderSource string,
+) error {
+	var err error
 	p.shader, err = device.CreateShaderModule(&wgpu.ShaderModuleDescriptor{
 		Label: label + " Overlay Shader",
 		WGSL:  shaderSource,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("compositor: %s overlay shader: %w", label, err)
+		return fmt.Errorf("compositor: %s overlay shader: %w", label, err)
 	}
 
 	if err := p.initLayouts(device, label); err != nil {
-		return nil, err
+		return err
 	}
 
 	p.pipeline, err = p.createRenderPipeline(device, surfaceFormat, label)
 	if err != nil {
-		return nil, err
+		return fmt.Errorf("compositor: %s overlay pipeline: %w", label, err)
 	}
 
-	if err := p.initUniforms(device, label); err != nil {
-		return nil, err
-	}
+	return p.initUniforms(device, label)
+}
 
-	p.uniformData = make([]byte, OverlayUniformSize)
-	p.Inited = true
-	return p, nil
+// Destroy releases all GPU resources of the pipeline. Safe on a nil or
+// partially initialized pipeline, and safe to call more than once.
+func (p *OverlayPipeline) Destroy() {
+	if p == nil {
+		return
+	}
+	if p.instanceBuf != nil {
+		p.instanceBuf.Release()
+		p.instanceBuf = nil
+		p.instanceBufSize = 0
+	}
+	if p.uniformBindGrp != nil {
+		p.uniformBindGrp.Release()
+		p.uniformBindGrp = nil
+	}
+	if p.uniformBuffer != nil {
+		p.uniformBuffer.Release()
+		p.uniformBuffer = nil
+	}
+	if p.pipeline != nil {
+		p.pipeline.Release()
+		p.pipeline = nil
+	}
+	if p.pipelineLayout != nil {
+		p.pipelineLayout.Release()
+		p.pipelineLayout = nil
+	}
+	if p.uniformLayout != nil {
+		p.uniformLayout.Release()
+		p.uniformLayout = nil
+	}
+	if p.shader != nil {
+		p.shader.Release()
+		p.shader = nil
+	}
+	p.uniformData = nil
+	p.Inited = false
+}
+
+// ensureOverlayPipeline lazily creates the overlay pipeline in *p. failed is
+// the error of an earlier attempt; the error returned replaces it. A failure
+// is logged once and remembered by the caller so a persistent error is not
+// retried (and its partial resources re-created) every frame.
+func ensureOverlayPipeline(
+	p **OverlayPipeline,
+	failed error,
+	device *wgpu.Device,
+	surfaceFormat gputypes.TextureFormat,
+	label string,
+) (bool, error) {
+	if *p != nil && (*p).Inited {
+		return true, nil
+	}
+	if failed != nil {
+		return false, failed
+	}
+	pipeline, err := InitOverlayPipeline(device, surfaceFormat, label, OverlayShaderSource)
+	if err != nil {
+		logger().Error("gogpu: overlay pipeline init failed", "overlay", label, "err", err)
+		return false, err
+	}
+	*p = pipeline
+	return true, nil
 }
 
 // initLayouts creates the bind group layout and pipeline layout.
@@ -218,7 +291,7 @@ func (p *OverlayPipeline) RenderInstances(
 	binary.LittleEndian.PutUint32(p.uniformData[0:4], math.Float32bits(float32(surfW)))
 	binary.LittleEndian.PutUint32(p.uniformData[4:8], math.Float32bits(float32(surfH)))
 	if err := device.Queue().WriteBuffer(p.uniformBuffer, 0, p.uniformData); err != nil {
-		slog.Error("compositor: overlay WriteBuffer (uniform) failed", "err", err)
+		logger().Error("compositor: overlay WriteBuffer (uniform) failed", "err", err)
 		return
 	}
 
@@ -234,14 +307,14 @@ func (p *OverlayPipeline) RenderInstances(
 			Usage: gputypes.BufferUsageVertex | gputypes.BufferUsageCopyDst,
 		})
 		if err != nil {
-			slog.Error("compositor: overlay CreateBuffer (instances) failed", "err", err)
+			logger().Error("compositor: overlay CreateBuffer (instances) failed", "err", err)
 			return
 		}
 		p.instanceBufSize = needed
 	}
 
 	if err := device.Queue().WriteBuffer(p.instanceBuf, 0, instanceData); err != nil {
-		slog.Error("compositor: overlay WriteBuffer (instances) failed", "err", err)
+		logger().Error("compositor: overlay WriteBuffer (instances) failed", "err", err)
 		return
 	}
 
@@ -255,7 +328,7 @@ func (p *OverlayPipeline) RenderInstances(
 		},
 	})
 	if err != nil {
-		slog.Error("compositor: overlay BeginRenderPass failed", "err", err)
+		logger().Error("compositor: overlay BeginRenderPass failed", "err", err)
 		return
 	}
 
@@ -265,6 +338,6 @@ func (p *OverlayPipeline) RenderInstances(
 	renderPass.Draw(gputypes.DrawArgs{VertexCount: 6, InstanceCount: instanceCount})
 
 	if err := renderPass.End(); err != nil {
-		slog.Error("compositor: overlay End render pass failed", "err", err)
+		logger().Error("compositor: overlay End render pass failed", "err", err)
 	}
 }

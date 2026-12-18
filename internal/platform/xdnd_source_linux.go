@@ -20,13 +20,12 @@ package platform
 
 import (
 	"fmt"
-	"log/slog"
 	"net/url"
 	"strings"
 	"time"
 
-	"github.com/gogpu/gogpu/internal/platform/x11"
 	"github.com/gogpu/gpucontext"
+	"github.com/trogonengine/platform/internal/platform/x11"
 )
 
 // startXDNDDrag initiates an XDND drag session from the given X11 platform.
@@ -49,7 +48,7 @@ func startXDNDDrag(p *x11.Platform, paths []string, done func(DragResult)) {
 
 	xdndAtoms := p.XDNDAtoms()
 	if xdndAtoms == nil {
-		slog.Warn("x11: XDND atoms not initialized, cannot start drag")
+		logger().Warn("x11: XDND atoms not initialized, cannot start drag")
 		if done != nil {
 			done(DragCancelled)
 		}
@@ -69,7 +68,7 @@ func startXDNDDrag(p *x11.Platform, paths []string, done func(DragResult)) {
 
 	// Take ownership of XdndSelection.
 	if err := conn.SetSelectionOwner(xdndAtoms.Selection, window, x11.CurrentTime); err != nil {
-		slog.Warn("x11: SetSelectionOwner for XdndSelection failed", "err", err)
+		logger().Warn("x11: SetSelectionOwner for XdndSelection failed", "err", err)
 		if done != nil {
 			done(DragCancelled)
 		}
@@ -82,7 +81,7 @@ func startXDNDDrag(p *x11.Platform, paths []string, done func(DragResult)) {
 	// GrabPointer(ownerEvents, grabWindow, eventMask, pointerMode, keyboardMode, confineTo, cursor, timestamp)
 	// pointerMode=1 (Async), keyboardMode=1 (Async), confineTo=0 (None), cursor=0 (None)
 	if _, err := conn.GrabPointer(true, window, grabEventMask, 1, 1, 0, 0, x11.CurrentTime); err != nil {
-		slog.Warn("x11: GrabPointer for drag failed", "err", err)
+		logger().Warn("x11: GrabPointer for drag failed", "err", err)
 		if done != nil {
 			done(DragCancelled)
 		}
@@ -97,19 +96,19 @@ func startXDNDDrag(p *x11.Platform, paths []string, done func(DragResult)) {
 
 	// Ungrab pointer.
 	if err := conn.UngrabPointer(x11.CurrentTime); err != nil {
-		slog.Warn("x11: UngrabPointer after drag failed", "err", err)
+		logger().Warn("x11: UngrabPointer after drag failed", "err", err)
 	}
 
 	// Clear selection ownership.
 	if err := conn.SetSelectionOwner(xdndAtoms.Selection, 0, x11.CurrentTime); err != nil {
-		slog.Warn("x11: clear XdndSelection owner failed", "err", err)
+		logger().Warn("x11: clear XdndSelection owner failed", "err", err)
 	}
 
 	// Clear drag source data.
 	p.SetDragSourceData("", 0)
 
 	if err := conn.Flush(); err != nil {
-		slog.Warn("x11: flush after drag cleanup failed", "err", err)
+		logger().Warn("x11: flush after drag cleanup failed", "err", err)
 	}
 
 	if done != nil {
@@ -252,7 +251,7 @@ func dragResultFromFinished(atoms *x11.XdndAtoms, data [5]uint32) DragResult {
 	if x11.Atom(data[2]) == atoms.ActionCopy {
 		return DragCopied
 	}
-	slog.Warn("x11: drop accepted with unexpected action",
+	logger().Warn("x11: drop accepted with unexpected action",
 		"action", data[2], "offered", uint32(atoms.ActionCopy))
 	return DragCancelled
 }
@@ -322,10 +321,10 @@ func sendXdndEnterSource(conn *x11.Connection, atoms *x11.XdndAtoms, source, tar
 		uint32(atoms.TextURIList),
 		0, 0,
 	); err != nil {
-		slog.Warn("x11: send XdndEnter failed", "err", err)
+		logger().Warn("x11: send XdndEnter failed", "err", err)
 	}
 	if err := conn.Flush(); err != nil {
-		slog.Warn("x11: flush after XdndEnter failed", "err", err)
+		logger().Warn("x11: flush after XdndEnter failed", "err", err)
 	}
 }
 
@@ -344,10 +343,10 @@ func sendXdndPosition(conn *x11.Connection, atoms *x11.XdndAtoms, source, target
 		0, // CurrentTime
 		uint32(atoms.ActionCopy),
 	); err != nil {
-		slog.Warn("x11: send XdndPosition failed", "err", err)
+		logger().Warn("x11: send XdndPosition failed", "err", err)
 	}
 	if err := conn.Flush(); err != nil {
-		slog.Warn("x11: flush after XdndPosition failed", "err", err)
+		logger().Warn("x11: flush after XdndPosition failed", "err", err)
 	}
 }
 
@@ -359,10 +358,10 @@ func sendXdndDrop(conn *x11.Connection, atoms *x11.XdndAtoms, source, target x11
 		0, // CurrentTime
 		0, 0,
 	); err != nil {
-		slog.Warn("x11: send XdndDrop failed", "err", err)
+		logger().Warn("x11: send XdndDrop failed", "err", err)
 	}
 	if err := conn.Flush(); err != nil {
-		slog.Warn("x11: flush after XdndDrop failed", "err", err)
+		logger().Warn("x11: flush after XdndDrop failed", "err", err)
 	}
 }
 
@@ -372,10 +371,10 @@ func sendXdndLeaveSource(conn *x11.Connection, atoms *x11.XdndAtoms, source, tar
 		uint32(source),
 		0, 0, 0, 0,
 	); err != nil {
-		slog.Warn("x11: send XdndLeave failed", "err", err)
+		logger().Warn("x11: send XdndLeave failed", "err", err)
 	}
 	if err := conn.Flush(); err != nil {
-		slog.Warn("x11: flush after XdndLeave failed", "err", err)
+		logger().Warn("x11: flush after XdndLeave failed", "err", err)
 	}
 }
 
@@ -406,7 +405,7 @@ func (ds *xdndDragState) waitForXdndFinished(p *x11.Platform, conn *x11.Connecti
 			return dragResultFromFinished(atoms, data)
 		}
 	}
-	slog.Warn("x11: XdndFinished timeout — target did not respond")
+	logger().Warn("x11: XdndFinished timeout — target did not respond")
 	return DragCancelled
 }
 

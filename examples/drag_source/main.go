@@ -16,9 +16,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gogpu/gogpu"
-	"github.com/gogpu/gogpu/gmath"
-	"github.com/gogpu/gogpu/input"
+	gogpu "github.com/trogonengine/platform"
+	"github.com/trogonengine/platform/gmath"
+	"github.com/trogonengine/platform/input"
 )
 
 const (
@@ -123,10 +123,9 @@ func createSeedFile() (path string, cleanup func(), err error) {
 }
 
 func (d *demo) onDrop(paths []string, x, y float64) {
-	lx := float32(x) / d.scale
-	fmt.Printf("[drop] received %d file(s) at physical (%.1f, %.1f):\n", len(paths), x, y)
+	fmt.Printf("[drop] received %d file(s) at (%.1f, %.1f):\n", len(paths), x, y)
 	dest := paneIn
-	if lx < d.half {
+	if float32(x) < d.half {
 		dest = paneOut
 	}
 	for _, path := range paths {

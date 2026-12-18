@@ -2,7 +2,7 @@ name: CI
 
 # CI Strategy:
 # - Tests run on Linux, macOS, and Windows (cross-platform GPU library)
-# - Go 1.25+ required (matches go.mod requirement)
+# - Go 1.27+ required (matches go.mod requirement)
 # - CGO_ENABLED=0: Pure Go library, no C compiler required
 #
 # Branch Strategy (GitHub Flow):
@@ -13,7 +13,7 @@ name: CI
 env:
   CGO_ENABLED: "0"
   # Never download a newer Go behind our back: each job must run the Go it asked
-  # for, or the minimum and oldstable legs prove nothing.
+  # for, or the minimum leg proves nothing.
   GOTOOLCHAIN: local
 
 on:
@@ -36,6 +36,12 @@ permissions:
   id-token: write  # Required for Codecov OIDC token
 
 jobs:
+  readme-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/check-go-version-statement
+
   # Build verification - Cross-platform
   build:
     name: Build - ${{ matrix.os }}
@@ -51,7 +57,7 @@ jobs:
         # examples/mandelbrot) are covered by neither this job nor the tests,
         # before or after this change.
         os: [ubuntu-latest, windows-latest]
-        go-version: ['1.25']
+        go-version: ['1.27']
 
     steps:
     - name: Checkout code
@@ -87,9 +93,9 @@ jobs:
   #   GOARCH=386 go build ./... fails with
   #   - internal/platform/platform_windows.go:213: constant 18446744073709551614 overflows uintptr
   #     (fixed in the same PR as this comment: the literal became ^uintptr(1));
-  #   - github.com/gogpu/wgpu/core/track: buffer.go:179, encoder_tracker.go:268, texture.go:250:
+  #   - github.com/trogonengine/gpu/core/track: buffer.go:179, encoder_tracker.go:268, texture.go:250:
   #     constant 4294967294 overflows int;
-  #   - github.com/gogpu/wgpu/internal/raytracing: build.go:198: math.MaxUint32 (4294967295)
+  #   - github.com/trogonengine/gpu/internal/raytracing: build.go:198: math.MaxUint32 (4294967295)
   #     overflows int.
   # wgpu screens those in v0.34.11 (fix/goarch-386, 1183df5, comparisons moved to uint64).
   # Add the leg — GOARCH=386 go build ./... and go test ./..., as the standard has it —
@@ -111,9 +117,9 @@ jobs:
         # (2026-12-09) while its oldstable sibling was served every time — one
         # runner slot removes the competing queue entry.
         os: [ubuntu-latest, windows-latest]
-        # The two supported releases. The go.mod minimum is the test-minimum
-        # job below, which tests exactly the `go` line we promise importers.
-        go-version: [oldstable, stable]
+        # oldstable (1.26) is older than the go.mod minimum. The test-minimum job
+        # below tests exactly the `go` line we promise importers.
+        go-version: [stable]
 
     steps:
     - name: Checkout code
@@ -159,46 +165,33 @@ jobs:
         flags: unittests
         name: codecov-gogpu
 
-  # macOS: both supported Go versions in ONE runner slot, sequentially.
+  # macOS: one job, so one runner slot.
   # `macos-latest` resolved to `macos-26-arm64` on this account (job 148464588115,
   # 2026-12-09), so the image is pinned explicitly to keep the arch the tests
   # already prove. The two separate macOS legs requested the same label, yet the
   # stable one was cancelled with zero steps five times in a row while its
   # oldstable sibling was served every time; one job means one queue entry.
-  # Steps run in order, so the stable version is only tested after oldstable
-  # passes — fail-fast per step.
+  #
+  # Paused since 2026-12-15: GitHub has too few macOS machines, and most jobs
+  # ended without getting one. To turn it on again, delete the `if` below and
+  # put test-macos back into the needs of the `required` job.
   test-macos:
-    name: Test - macos-26 - Go oldstable and stable
+    name: Test - macos-26 - Go stable
+    if: false
     runs-on: macos-26
 
     steps:
     - name: Checkout code
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-    - name: Set up Go (oldstable)
-      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-      with:
-        go-version: oldstable
-        cache: true
-
-    - name: Download dependencies
-      run: go mod download
-
-    - name: Run tests (oldstable)
-      shell: bash
-      run: go test -v -count=1 ./...
-
-    - name: Run tests with the race detector (oldstable)
-      shell: bash
-      env:
-        CGO_ENABLED: "1"
-      run: go test -race -count=1 ./...
-
     - name: Set up Go (stable)
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version: stable
         cache: true
+
+    - name: Download dependencies
+      run: go mod download
 
     - name: Run tests (stable)
       shell: bash
@@ -251,7 +244,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: '1.25'
+        go-version: '1.27'
         cache: true
 
     - name: Download dependencies
@@ -272,7 +265,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: '1.25'
+        go-version: '1.27'
         cache: true
 
     # The pinned golangci-lint (version and sha256 live in the action) comes
@@ -313,7 +306,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: '1.25'
+        go-version: '1.27'
         cache: true
 
     - name: Set up golangci-lint
@@ -370,7 +363,7 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: '1.25'
+        go-version: '1.27'
         cache: true
 
     # go-mod-outdated is pinned in tools/go.mod (checksums in tools/go.sum,
@@ -415,10 +408,10 @@ jobs:
           fi
         }
 
-        check_ecosystem_dep "github.com/gogpu/wgpu" "gogpu/wgpu"
-        check_ecosystem_dep "github.com/gogpu/naga" "gogpu/naga"
-        check_ecosystem_dep "github.com/gogpu/gg" "gogpu/gg"
-        check_ecosystem_dep "github.com/go-webgpu/goffi" "go-webgpu/goffi"
+        check_ecosystem_dep "github.com/trogonengine/gpu" "gogpu/wgpu"
+        check_ecosystem_dep "github.com/trogonengine/shader" "gogpu/naga"
+        check_ecosystem_dep "github.com/trogonengine/canvas" "gogpu/gg"
+        check_ecosystem_dep "github.com/trogonengine/goffi" "go-webgpu/goffi"
 
         [ $WARNINGS -gt 0 ] && echo "::warning::$WARNINGS ecosystem dep(s) outdated. Run: go get <dep>@latest"
         exit 0  # Non-blocking
@@ -434,7 +427,7 @@ jobs:
 
     - name: Verify compositor unidirectional deps
       run: |
-        if grep -rn '"github.com/gogpu/gogpu"' internal/compositor/*.go 2>/dev/null; then
+        if grep -rn '"github.com/trogonengine/platform"' internal/compositor/*.go 2>/dev/null; then
           echo "::error::internal/compositor imports root package — circular dependency!"
           exit 1
         fi
@@ -467,7 +460,7 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [build, test, test-macos, test-minimum, golden-tests, lint, lint-targets, formatting, deps]
+    needs: [build, test, test-minimum, golden-tests, lint, lint-targets, formatting, deps]
     runs-on: ubuntu-latest
 
     steps:

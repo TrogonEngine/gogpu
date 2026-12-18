@@ -18,9 +18,21 @@ func NewWindowID() WindowID {
 	return WindowID(nextWindowID.Add(1))
 }
 
+// DefaultAppID is the application ID of a window whose Config has none.
+const DefaultAppID = "gogpu"
+
+// AppIDOrDefault returns id, or DefaultAppID when id is empty.
+func AppIDOrDefault(id string) string {
+	if id == "" {
+		return DefaultAppID
+	}
+	return id
+}
+
 // Config holds platform-agnostic window configuration.
 type Config struct {
 	Title                string
+	AppID                string // Wayland app ID and X11 WM_CLASS; "" means DefaultAppID
 	Width                int
 	Height               int
 	Resizable            bool
@@ -67,10 +79,11 @@ type Event struct {
 	PhysicalWidth  int // for resize events: physical pixels (GPU framebuffer)
 	PhysicalHeight int // for resize events: physical pixels (GPU framebuffer)
 
-	// IME composition events. The payload is behind a pointer, like DragPaths:
-	// only IME events allocate it, and every other event keeps Event small
-	// enough to pass by value through the queue and the platform helpers.
-	IME *IMEEvent
+	// Payload is the data an event carries behind a pointer, so every event
+	// without one keeps Event small enough to pass by value through the queue
+	// and the platform helpers: the IME composition state of an IME lifecycle
+	// event, or the LayoutText of a key press. Nil when the event has none.
+	Payload *EventPayload
 
 	// Pointer (EventPointer*)
 	Pointer gpucontext.PointerEvent
@@ -80,8 +93,8 @@ type Event struct {
 
 	// File drag-and-drop (EventDragEnter, EventDragDrop, EventDragMove, EventDragLeave)
 	DragPaths []string // file paths (set on DragEnter and DragDrop)
-	DragX     float64  // drop/hover position in physical pixels
-	DragY     float64  // drop/hover position in physical pixels
+	DragX     float64  // drop/hover position, window-local, in logical DIP (like pointer events)
+	DragY     float64  // drop/hover position, window-local, in logical DIP (like pointer events)
 
 	// Scale factor (EventScaleChanged)
 	ScaleFactor float64
@@ -100,6 +113,45 @@ type Event struct {
 	// destroyed behind the application's back, or the display connection
 	// failed. Close handlers are not consulted.
 	Forced bool
+}
+
+// EventPayload holds the data an Event carries behind a pointer.
+type EventPayload struct {
+	// IME is the composition payload of an IME lifecycle event.
+	IME *IMEEvent
+	// LayoutText is the text the active keyboard layout assigns to a key
+	// press: Shift applied, Option/Meta, Alt, Ctrl and Command ignored;
+	// control text the layout assigns (Enter "\r", Tab "\t", Escape "\x1b")
+	// is kept. Side data of EventKeyDown, not committed text.
+	LayoutText string
+}
+
+// IMEPayload returns the IME payload of an IME lifecycle event, nil otherwise.
+func (e *Event) IMEPayload() *IMEEvent {
+	if e.Payload == nil {
+		return nil
+	}
+	return e.Payload.IME
+}
+
+// LayoutText returns the layout text an EventKeyDown carries: the text the
+// active keyboard layout assigns to the key press, with Shift applied and
+// Option/Meta, Alt, Ctrl and Command ignored; control text the layout assigns
+// (Enter "\r", Tab "\t", Escape "\x1b") is kept. Empty on a release and for a
+// key with no layout-text representation.
+func (e *Event) LayoutText() string {
+	if e.Payload == nil {
+		return ""
+	}
+	return e.Payload.LayoutText
+}
+
+// keyEventPayload boxes the layout text of a key press; empty is nil.
+func keyEventPayload(s string) *EventPayload {
+	if s == "" {
+		return nil
+	}
+	return &EventPayload{LayoutText: s}
 }
 
 // IMEEvent is the payload of the IME lifecycle events. Text positions are
@@ -136,6 +188,9 @@ const (
 	EventDragDrop     // Files dropped on window
 	EventDragLeave    // Files left window area
 	EventScaleChanged // DPI scale factor changed (ADR-059)
+
+	// EventFontScaleChanged tells that FontScale has another answer.
+	EventFontScaleChanged
 
 	// IME lifecycle events. Composition text travels separately from EventChar
 	// so the app layer routes preedit and committed text without double
@@ -223,7 +278,9 @@ type PlatformManager interface {
 	// HighContrast returns true if high contrast mode is active.
 	HighContrast() bool
 
-	// FontScale returns font size preference multiplier.
+	// FontScale returns the text size that the person chose in the settings of
+	// the system, 1 for the normal one. It is on top of the window's
+	// ScaleFactor and has nothing of it. EventFontScaleChanged tells of changes.
 	FontScale() float32
 
 	// SubpixelLayout returns the display's subpixel arrangement for LCD text.

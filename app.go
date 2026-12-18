@@ -2,20 +2,23 @@ package gogpu
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/gogpu/gogpu/input"
-	"github.com/gogpu/gogpu/internal/platform"
-	"github.com/gogpu/gogpu/internal/thread"
 	"github.com/gogpu/gpucontext"
+	"github.com/trogonengine/platform/input"
+	"github.com/trogonengine/platform/internal/platform"
+	"github.com/trogonengine/platform/internal/thread"
 )
 
 type appRenderLoop interface {
-	RunOnRenderThreadVoid(fn func())
+	// RunOnRenderThreadVoid runs fn on the render thread and waits. It
+	// returns an error, without running fn, if the render thread stopped.
+	RunOnRenderThreadVoid(fn func()) error
 	Stop()
 	RequestResize(w, h uint32)
 	ConsumePendingResize() (uint32, uint32, bool)
@@ -45,11 +48,14 @@ type App struct {
 	config            Config
 	manager           platform.PlatformManager // process-level (multi-window)
 	platWindow        platform.PlatformWindow  // primary window (per-window ops)
+	startedWindow     platform.PlatformWindow  // primary window HostLoop.Start created; kept for Stop after a close clears platWindow
+	loopOwner         loopOwner                // the loop that started the app; set before its startup callbacks run
 	renderer          *Renderer
 	primaryPlatformID platform.WindowID
 
 	// Multi-thread rendering
 	renderLoop appRenderLoop
+	vsync      atomic.Int32 // a vsyncOverride
 
 	// User callbacks
 	onDraw             func(*Context)
@@ -65,6 +71,10 @@ type App struct {
 	onSurfaceLost      func(error)                        // surface-loss episode (P2-API-009)
 	onDeviceLost       func(error)                        // terminal device loss (P2-API-009)
 	onFileDrop         func(paths []string, x, y float64) // OS file drag-and-drop
+	onFocus            func(focused bool)                 // App.OnFocus; separate from the EventSource slot
+	onDragEnter        func(paths []string, x, y float64) // OS file drag entered the window
+	onDragMove         func(x, y float64)                 // OS file drag moved over the window
+	onDragLeave        func()                             // OS file drag left without dropping
 	hitTestCallback    gpucontext.HitTestCallback
 
 	// State
@@ -81,7 +91,7 @@ type App struct {
 	// Event-driven rendering
 	invalidator   *Invalidator
 	pendingRedraw atomic.Bool
-	animations    *AnimationController
+	animations    AnimationController // zero value usable: tokens may start before Run (#621)
 	// wakeupFn unblocks WaitEvents from any goroutine (Quit, timers).
 	// Stored atomically so Quit never races with manager/invalidator publish.
 	wakeupFn atomic.Value // holds func()
@@ -117,6 +127,10 @@ type App struct {
 	// during classifyEvent dispatch and drained each frame.
 	inputEvents []gpucontext.InputEvent
 
+	// Reused by every pump, so draining events allocates no slices.
+	pumpedEvents     []platform.Event
+	secondaryResizes []platform.Event
+
 	// Resource tracker for automatic GPU resource cleanup on shutdown.
 	// Created on first use through resourceTracker(), which may be called
 	// from any goroutine.
@@ -146,7 +160,6 @@ func NewApp(config Config) *App {
 	return &App{
 		config:                 config,
 		quitOnLastWindowClosed: true,
-		animations:             &AnimationController{},
 		// Created here, not in Run, so RequestRedraw from another goroutine
 		// never races with Run publishing it.
 		invalidator: newInvalidator(nil),
@@ -227,8 +240,9 @@ func (a *App) OnMemoryWarning(fn func()) *App {
 // (ADR-026: the app must drop GPU surfaces immediately, e.g. Android onStop),
 // this reports a GPU-side loss that gogpu recovers from on its own.
 //
-// The callback runs on the event-loop goroutine and must not block — a stalled
-// surface callback stalls the very recovery it reports.
+// The callback runs on the event-loop goroutine, from PumpEvents under a
+// HostLoop, and must not block — a stalled surface callback stalls the very
+// recovery it reports.
 func (a *App) OnSurfaceLost(fn func(err error)) *App {
 	a.onSurfaceLost = fn
 	return a
@@ -246,7 +260,8 @@ func (a *App) OnSurfaceLost(fn func(err error)) *App {
 // callback never fires and rendering continues.
 //
 // The callback runs once, on the event-loop goroutine, before Run returns; it
-// must not block. After Run returns that error the App is not re-runnable —
+// must not block. Under a HostLoop it runs from PumpEvents, and Running then
+// reports false. After Run returns that error the App is not re-runnable —
 // restarting means a new process (an in-place restart would be a separate,
 // later addition).
 func (a *App) OnDeviceLost(fn func(err error)) *App {
@@ -277,6 +292,10 @@ func (a *App) OnUpdate(fn func(float64)) *App {
 // OnResize sets the callback for window resize events.
 // If the primary window has been created (after Run starts), its resize
 // callback is also updated to stay in sync.
+//
+// A minimized window reports 0x0 on Windows and X11, and its size again when
+// restored: guard any division by width or height (aspect ratios,
+// projection matrices).
 func (a *App) OnResize(fn func(width, height int)) *App {
 	a.onResize = fn
 	if a.primaryWindow != nil {
@@ -306,11 +325,45 @@ func (a *App) OnAnyWindowClosed(fn func(WindowID)) *App {
 
 // OnDragDrop sets the callback for OS file drag-and-drop events.
 // When files are dragged from the OS file manager and dropped on the window,
-// this callback is invoked with the list of file paths and the drop position
-// in physical pixels. Supported on Windows (WM_DROPFILES), macOS
+// this callback is invoked with the list of file paths and the drop position,
+// window-local in logical (DIP) units on every platform, the units of pointer
+// events and App.Size(). Supported on Windows (WM_DROPFILES), macOS
 // (NSDraggingDestination), X11 (XDND v5), and Wayland (wl_data_device).
 func (a *App) OnDragDrop(fn func(paths []string, x, y float64)) *App {
 	a.onFileDrop = fn
+	return a
+}
+
+// OnDragEnter sets the callback for an OS file drag entering the window,
+// before anything is dropped. Together with OnDragMove and OnDragLeave it lets
+// an application show where a drop would land — a highlighted folder, a
+// forbidden zone — while the user is still dragging. x and y are window-local
+// logical (DIP) units, like OnDragDrop's and pointer events'. paths may be
+// empty: X11 and Wayland only hand the paths over on the drop itself.
+//
+// Supported where the platform reports the drag in progress: macOS
+// (draggingEntered:), X11 (XdndEnter/XdndPosition) and Wayland
+// (wl_data_device.enter). Windows uses WM_DROPFILES, which reports only the
+// drop, so these callbacks never fire there.
+func (a *App) OnDragEnter(fn func(paths []string, x, y float64)) *App {
+	a.onDragEnter = fn
+	return a
+}
+
+// OnDragMove sets the callback for an OS file drag moving over the window.
+// It fires after OnDragEnter, as often as the platform reports motion, with x
+// and y window-local in logical (DIP) units, like OnDragDrop's. See
+// OnDragEnter for platform support.
+func (a *App) OnDragMove(fn func(x, y float64)) *App {
+	a.onDragMove = fn
+	return a
+}
+
+// OnDragLeave sets the callback for an OS file drag leaving the window
+// without dropping, or being canceled over it. A drag that ends in a drop
+// reports OnDragDrop instead. See OnDragEnter for platform support.
+func (a *App) OnDragLeave(fn func()) *App {
+	a.onDragLeave = fn
 	return a
 }
 
@@ -329,9 +382,10 @@ func (a *App) Title() string {
 
 // OnFocus registers a callback invoked when the window gains or loses focus.
 // The callback receives true when the window becomes focused, false when it loses focus.
+// It is independent of EventSource().OnFocus: registering one does not
+// replace the other.
 func (a *App) OnFocus(fn func(focused bool)) *App {
-	a.EventSource() // ensure eventSource is initialized
-	a.eventSource.OnFocus(fn)
+	a.onFocus = fn
 	return a
 }
 
@@ -373,8 +427,9 @@ func (a *App) SetMaxSize(width, height int) {
 // RequestSize requests the primary window to resize its content area to the
 // given logical size in DIP (device-independent pixels). Non-positive dimensions
 // are ignored. The size is clamped to any configured min/max constraints.
-// The request is ignored when the window is in fullscreen mode. On Wayland,
-// this is advisory — the compositor may reject the request for tiled windows.
+// The request is ignored when the window is in fullscreen mode. On Wayland
+// it is also ignored while the window is maximized or tiled, where the
+// compositor owns the size; otherwise OnResize reports the new size.
 func (a *App) RequestSize(width, height int) {
 	if width <= 0 || height <= 0 {
 		return
@@ -448,32 +503,35 @@ var _ ResourceTracker = (*App)(nil)
 //
 // This ensures the window never shows "Not Responding" during heavy
 // GPU operations like swapchain recreation (vkDeviceWaitIdle).
+//
+// Run returns ErrHostLoopStarted when a HostLoop or another Run has started
+// the app, from its own callbacks too, and after either has stopped.
 func (a *App) Run() error {
 	// Lock main goroutine to OS main thread.
 	// Required for Win32/Cocoa window operations.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	platWindow, err := a.initPlatform()
-	if err != nil {
+	// Run is a HostLoop with gogpu's own render thread and loop.
+	//
+	// On Windows, DefWindowProc enters a modal message loop during window
+	// drag/resize that blocks the main loop entirely. A WM_TIMER (~60fps)
+	// fires inside the modal loop to invoke modalFrameTick, which runs the
+	// same update+render cycle as the main loop, on the main thread, so
+	// onUpdate and onDraw stay serialized. On macOS/Linux it is never called.
+	// Future: an independent render thread running on its own schedule would
+	// eliminate this callback entirely. See ROADMAP.md for details.
+	loop := HostLoop{app: a}
+	if err := loop.start(loopOwnerRun, newRunRenderLoopFn, a.modalFrameTick); err != nil {
 		return err
 	}
-	a.renderLoop = thread.NewRenderLoop()
+	defer loop.Stop()
 
-	if err := a.initRenderer(platWindow); err != nil {
-		platWindow.Destroy()
-		a.manager.Destroy()
-		// The instance goes last, after the display is closed (see shutdown).
-		if a.renderer != nil {
-			a.renderLoop.RunOnRenderThreadVoid(a.renderer.ReleaseInstance)
-		}
-		a.renderLoop.Stop()
-		return err
-	}
-
-	a.startPrimaryWindow(platWindow)
-	defer a.shutdown(platWindow)
-	a.startRunLoop()
+	// macOS's live resize is the same kind of loop: AppKit runs the drag
+	// inside the event pump, and Run draws its frames from the live-resize
+	// hook. A HostLoop installs neither, so nothing draws inside its pump.
+	a.setupLiveResizeHook(a.platWindow)
+	a.setupLiveResizePhaseHooks(a.platWindow)
 
 	// Main loop with three rendering modes (ADR-023):
 	//   1. IDLE: No activity — block on OS events (0% CPU, <1ms response)
@@ -481,8 +539,6 @@ func (a *App) Run() error {
 	//      OnDraw ONLY when RequestRedraw() called (demand-driven, <1% GPU)
 	//   3. CONTINUOUS: ContinuousRender=true — OnDraw every VSync (game loop)
 	a.runMainLoop()
-
-	a.lifecycle = AppIdle
 	if a.deviceLostErr != nil {
 		return a.deviceLostErr
 	}
@@ -505,11 +561,19 @@ func (a *App) startPrimaryWindow(platWindow platform.PlatformWindow) {
 	a.registerPrimaryWindow(platWindow, startHidden)
 }
 
+// onRenderThread runs f on the render thread and waits for it. Once the
+// render thread has stopped, f is skipped: that only happens at shutdown,
+// when there is nothing left to draw, resize or release on it. Callers that
+// build resources use RunOnRenderThreadVoid and check its error instead.
+func (a *App) onRenderThread(f func()) {
+	_ = a.renderLoop.RunOnRenderThreadVoid(f)
+}
+
 // syncInitialSurfaceSize reconciles the GPU surface with the window size
 // before the first frame. On macOS, PhysicalSize can be 0×0 until the first
 // layout, so initRenderer may leave surface configuration pending.
 func (a *App) syncInitialSurfaceSize() {
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	a.onRenderThread(func() {
 		if a.renderer != nil && a.platWindow != nil && a.renderer.primary != nil {
 			pw, ph := a.platWindow.PhysicalSize()
 			if pw > 0 && ph > 0 {
@@ -535,7 +599,7 @@ func (a *App) syncInitialSurfaceSize() {
 // points into unloaded code and SIGSEGVs. Close the display while the ICD
 // is still loaded, release the instance afterwards.
 func (a *App) shutdown(platWindow platform.PlatformWindow) {
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	a.onRenderThread(func() {
 		a.renderer.WaitForGPU()
 		a.renderer.DrainDeferredDestroys()
 		_ = a.resourceTracker().CloseAll()
@@ -543,15 +607,22 @@ func (a *App) shutdown(platWindow platform.PlatformWindow) {
 			a.onClose()
 		}
 	})
-	// Secondary windows' surfaces belong to the instance too: release them
-	// with the primary's, before the device and instance go away.
+	a.destroyRendererAndPlatform(platWindow)
+}
+
+// destroyRendererAndPlatform runs steps 2 to 5 of shutdown. A start whose
+// renderer failed runs it too, so what newRenderer created is released in the
+// same order.
+func (a *App) destroyRendererAndPlatform(platWindow platform.PlatformWindow) {
 	secondaries := a.secondaryWindows()
-	a.renderLoop.RunOnRenderThreadVoid(func() {
-		for _, w := range secondaries {
-			w.surface.destroy()
-		}
-		a.renderer.Destroy()
-	})
+	if a.renderer != nil {
+		a.onRenderThread(func() {
+			for _, w := range secondaries {
+				w.surface.destroy()
+			}
+			a.renderer.Destroy()
+		})
+	}
 	for _, w := range secondaries {
 		if w.platWindow != nil {
 			w.platWindow.Destroy()
@@ -559,9 +630,9 @@ func (a *App) shutdown(platWindow platform.PlatformWindow) {
 	}
 	platWindow.Destroy()
 	a.manager.Destroy()
-	a.renderLoop.RunOnRenderThreadVoid(func() {
-		a.renderer.ReleaseInstance()
-	})
+	if a.renderer != nil {
+		a.onRenderThread(a.renderer.ReleaseInstance)
+	}
 	a.renderLoop.Stop()
 }
 
@@ -604,10 +675,6 @@ func (a *App) startRunLoop() {
 		a.invalidator.setWakeup(a.manager.WakeUp)
 	}
 	a.wakeupFn.Store(a.manager.WakeUp)
-	// Keep animations started before Run.
-	if a.animations == nil {
-		a.animations = &AnimationController{}
-	}
 	if a.pendingRedraw.Swap(false) {
 		a.invalidator.Invalidate()
 	}
@@ -618,10 +685,9 @@ func (a *App) startRunLoop() {
 // events when idle, processes platform events, ticks onUpdate, and draws
 // a frame when the three-mode state detection (ADR-023) calls for one.
 func (a *App) runFrame() {
-	// Reset the public input event queue (ADR-058) once per frame, reusing the
-	// backing array. Events processed while waiting for the frame gate
-	// accumulate until onUpdate.
-	a.inputEvents = a.inputEvents[:0]
+	// Start the frame's input once: events processed while waiting for the
+	// frame gate accumulate until onUpdate.
+	a.beginInputFrame()
 
 	continuousRender := a.config.ContinuousRender
 	animating := a.animations.IsAnimating()
@@ -671,15 +737,6 @@ func (a *App) runFrame() {
 		a.onUpdate(deltaTime)
 	}
 
-	// Advance input state AFTER onUpdate so edge detectors (JustPressed,
-	// JustReleased, Mouse.Delta) are visible during the callback.
-	// Update() sets previous = current, clearing edges for the next frame.
-	// Order: events → onUpdate (user reads edges) → Update (clear).
-	// Matches Ebiten, Unity, Godot — all clear edges after user callback.
-	if a.inputState != nil {
-		a.inputState.Update()
-	}
-
 	// Check if onUpdate triggered RequestRedraw (UI spinner, animation tick).
 	if a.invalidator.Consume() {
 		invalidated = true
@@ -696,7 +753,8 @@ func (a *App) runFrame() {
 			// onUpdate) while the compositor still holds the last frame.
 			// The frame callback only gates drawing and does not request a
 			// frame, so keep the request for the next iteration, which
-			// waits for the gate and then draws.
+			// waits for the gate and then draws. The same when the gate timed
+			// out (hidden Wayland window).
 			a.invalidator.Invalidate()
 		}
 	}
@@ -742,13 +800,41 @@ func (a *App) noWindowHasArea() bool {
 	return true
 }
 
+// frameGateTimeout bounds waitForFrameGate. A Wayland window that is
+// minimized or on another workspace gets no frame callbacks at all, so
+// without a bound onUpdate would stop until the window is shown again.
+var frameGateTimeout = 100 * time.Millisecond
+
+// beginInputFrame clears the previous frame's input edges and empties the
+// public input event queue (ADR-058), reusing its backing array. It runs
+// before the frame's events are applied, so edge detectors (JustPressed,
+// JustReleased, Mouse.Delta) hold from this frame's events until the next
+// frame: onUpdate, which runs after them, sees each edge once. Run calls it
+// once per frame, however many pumps the frame gate takes; a HostLoop once
+// per PumpEvents.
+func (a *App) beginInputFrame() {
+	if a.inputState != nil {
+		a.inputState.Update()
+	}
+	a.inputEvents = a.inputEvents[:0]
+}
+
 // waitForFrameGate blocks while a frame is due but the compositor still holds
 // the previous one (Wayland frame callback pending), so OnDraw would be
 // skipped. Without it the loop spun: it burned a core and ran onUpdate
 // thousands of times per drawn frame. Events that arrive meanwhile are
-// processed; Quit, window close and device loss end the wait.
+// processed; Quit, window close and device loss end the wait. After
+// frameGateTimeout the wait ends with the gate still closed: the loop then
+// ticks onUpdate without drawing, about ten times a second while hidden.
 func (a *App) waitForFrameGate() {
-	for !a.frameCallbackReady() && a.running.Load() && a.deviceLostErr == nil {
+	if a.frameCallbackReady() {
+		return
+	}
+	deadline := time.Now().Add(frameGateTimeout)
+	timer := time.AfterFunc(frameGateTimeout, a.manager.WakeUp)
+	defer timer.Stop()
+	for !a.frameCallbackReady() && a.running.Load() && a.deviceLostErr == nil &&
+		time.Now().Before(deadline) {
 		a.manager.WaitEvents()
 		a.processEventsMultiThread()
 	}
@@ -775,6 +861,13 @@ func (a *App) deliverLossCallbacks() {
 
 // newPlatformManagerFn creates a platform manager; replaced in tests to inject mocks.
 var newPlatformManagerFn func() platform.PlatformManager = platform.NewManager
+
+// newRendererFn creates the renderer; replaced in tests to run without a GPU.
+var newRendererFn = newRenderer
+
+// newRunRenderLoopFn makes Run's render loop, starting its render thread;
+// replaced in tests to see whether a Run made one.
+var newRunRenderLoopFn = func() appRenderLoop { return thread.NewRenderLoop() }
 
 // initPlatform initializes the platform manager, applies pending menu,
 // and creates the primary window. All operations must be on the main thread.
@@ -824,25 +917,6 @@ func (a *App) initPlatform() (platform.PlatformWindow, error) {
 	_ = a.Input()       // ensures a.inputState is initialized
 	_ = a.EventSource() // ensures a.eventSource is initialized
 
-	// Enable rendering during Win32 modal drag/resize loop.
-	//
-	// On Windows, DefWindowProc enters a modal message loop during window
-	// drag/resize that blocks our main loop entirely. A WM_TIMER (~60fps)
-	// fires inside the modal loop to invoke this callback, which runs the
-	// same update+render cycle as the normal main loop.
-	//
-	// This callback runs on the main thread (same as the normal loop),
-	// preserving serialization between onUpdate and onDraw — no data races.
-	//
-	// On macOS/Linux this is a no-op (those platforms have no modal loops).
-	//
-	// Future: An independent render thread running on its own schedule
-	// would eliminate this callback entirely. See ROADMAP.md for details.
-	a.platWindow.SetModalFrameCallback(a.modalFrameTick)
-
-	a.setupLiveResizeHook(platWindow)
-	a.setupLiveResizePhaseHooks(platWindow)
-
 	return platWindow, nil
 }
 
@@ -862,13 +936,7 @@ func (a *App) applyPendingMenus() {
 			continue
 		}
 		for _, item := range items {
-			mgr.AddToSystemMenu(platform.SystemMenu(menu), []platform.MenuItem{{
-				Title:     item.Title,
-				Action:    item.Action,
-				Role:      platform.MenuRole(item.Role),
-				Disabled:  item.Disabled,
-				Separator: item.Separator,
-			}})
+			mgr.AddToSystemMenu(platform.SystemMenu(menu), convertMenuToPlatformItems([]MenuItem{item}))
 		}
 	}
 	a.pendingSystemMenuItems = nil
@@ -929,12 +997,12 @@ func (a *App) setupLiveResizePhaseHooks(platWindow platform.PlatformWindow) {
 }
 
 // setTransactionPresent toggles Metal transaction-based present on the
-// render thread. Called from the live-resize phase hooks (see initPlatform).
+// render thread. Called from the live-resize phase hooks (see Run).
 func (a *App) setTransactionPresent(enabled bool) {
 	if a.renderLoop == nil || a.renderer == nil {
 		return
 	}
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	a.onRenderThread(func() {
 		if a.renderer.primary != nil {
 			a.renderer.primary.setTransactionPresent(enabled)
 		}
@@ -946,15 +1014,17 @@ func (a *App) setTransactionPresent(enabled bool) {
 func (a *App) initRenderer(platWindow platform.PlatformWindow) error {
 	// Initialize renderer on render thread (all GPU operations must be on same thread)
 	var initErr error
-	a.renderLoop.RunOnRenderThreadVoid(func() {
-		a.renderer, initErr = newRenderer(platWindow, &a.config)
+	if err := a.renderLoop.RunOnRenderThreadVoid(func() {
+		a.renderer, initErr = newRendererFn(platWindow, &a.config)
 		if a.renderer != nil {
 			// Loss delivery (P2-API-009): the render thread nudges the event
 			// loop after recording a loss, so delivery does not wait for an
 			// unrelated event. RequestRedraw is safe from any goroutine.
 			a.renderer.wake = a.RequestRedraw
 		}
-	})
+	}); err != nil {
+		return fmt.Errorf("gogpu: init renderer: %w", err)
+	}
 	if initErr != nil {
 		return initErr
 	}
@@ -972,63 +1042,73 @@ func (a *App) processEventsMultiThread() {
 	// Collect all events first, then process.
 	// This allows us to coalesce resize events.
 	var lastResize *platform.Event
-	var events []platform.Event
-
 	for {
 		event := a.manager.PollEvents()
 		if event.Type == platform.EventNone {
 			break
 		}
-		events = append(events, event)
+		a.pumpedEvents = append(a.pumpedEvents, event)
 	}
 
 	// Classify events by type and window.
-	var secondaryResizes []platform.Event
-	for i := range events {
-		lastResize, secondaryResizes = a.classifyEvent(&events[i], lastResize, secondaryResizes)
+	for i := range a.pumpedEvents {
+		lastResize, a.secondaryResizes = a.classifyEvent(&a.pumpedEvents[i], lastResize, a.secondaryResizes)
 	}
 
 	// Queue primary window resize for render thread (deferred pattern).
 	// RequestResize is an atomic coalesced store so rapid live-resize events
 	// (macOS) collapse to one configure() call per render frame.
 	if lastResize != nil && a.platWindow != nil && !a.platWindow.InSizeMove() {
-		// Queue PHYSICAL size for render thread (GPU surface reconfiguration)
-		physW, physH := lastResize.PhysicalWidth, lastResize.PhysicalHeight
-		if w, h, ok := physicalSizeUint32(physW, physH); ok {
-			a.renderLoop.RequestResize(w, h)
-		}
-
-		// Call user callback with LOGICAL size (what user expects for layout).
-		// App.OnResize keeps the primary window's callback in step, so the
-		// window's own is the one to call: PrimaryWindow().SetOnResize may
-		// have replaced it.
-		onResize := a.onResize
-		if a.primaryWindow != nil {
-			onResize = a.primaryWindow.onResize
-		}
-		if onResize != nil {
-			onResize(lastResize.Width, lastResize.Height)
-		}
-
-		// The EventSource contract carries the same callback; subscribers only
-		// saw it if the adapter was dispatched here (P2-EVENT-007).
-		if a.eventSource != nil {
-			a.eventSource.dispatchResize(lastResize.Width, lastResize.Height)
-		}
-
-		// Resize requires a render to reconfigure swapchain and repaint.
-		a.RequestRedraw()
+		a.applyPrimaryResize(lastResize)
 	}
 
 	// Handle secondary window resize events.
-	for i := range secondaryResizes {
-		a.handleSecondaryResize(secondaryResizes[i])
+	for i := range a.secondaryResizes {
+		a.handleSecondaryResize(a.secondaryResizes[i])
 	}
 
 	// Dispatch end-of-frame events (gestures computed from pointer events)
 	if a.eventSource != nil {
 		a.eventSource.dispatchEndFrame()
 	}
+
+	// The buffers are kept for the next pump, but their events end with this
+	// one: clear them, so no IME text or dropped path stays reachable.
+	clear(a.pumpedEvents)
+	a.pumpedEvents = a.pumpedEvents[:0]
+	clear(a.secondaryResizes)
+	a.secondaryResizes = a.secondaryResizes[:0]
+}
+
+// applyPrimaryResize queues the primary window's new physical size for the
+// render thread and reports the logical size to the resize callbacks.
+func (a *App) applyPrimaryResize(lastResize *platform.Event) {
+	// Queue PHYSICAL size for render thread (GPU surface reconfiguration)
+	physW, physH := lastResize.PhysicalWidth, lastResize.PhysicalHeight
+	if w, h, ok := physicalSizeUint32(physW, physH); ok {
+		a.renderLoop.RequestResize(w, h)
+	}
+
+	// Call user callback with LOGICAL size (what user expects for layout).
+	// App.OnResize keeps the primary window's callback in step, so the
+	// window's own is the one to call: PrimaryWindow().SetOnResize may
+	// have replaced it.
+	onResize := a.onResize
+	if a.primaryWindow != nil {
+		onResize = a.primaryWindow.onResize
+	}
+	if onResize != nil {
+		onResize(lastResize.Width, lastResize.Height)
+	}
+
+	// The EventSource contract carries the same callback; subscribers only
+	// saw it if the adapter was dispatched here (P2-EVENT-007).
+	if a.eventSource != nil {
+		a.eventSource.dispatchResize(lastResize.Width, lastResize.Height)
+	}
+
+	// Resize requires a render to reconfigure swapchain and repaint.
+	a.RequestRedraw()
 }
 
 // handleSecondaryResize resizes a secondary window's surface on the render thread.
@@ -1040,7 +1120,7 @@ func (a *App) handleSecondaryResize(ev platform.Event) {
 	physW, physH := ev.PhysicalWidth, ev.PhysicalHeight
 	if physW > 0 && physH > 0 {
 		ws := w.surface
-		a.renderLoop.RunOnRenderThreadVoid(func() {
+		a.onRenderThread(func() {
 			ws.resize(physW, physH, a.renderer.device, a.renderer.adapter)
 		})
 	}
@@ -1071,7 +1151,11 @@ func (a *App) handleFocusEvent(event *platform.Event) {
 	if event.Focused {
 		if w := a.windowManager.getByPlatformID(event.WindowID); w != nil {
 			a.windowManager.setFocus(w.id)
+			a.focusIMEWindow(w.platWindow)
 		}
+	}
+	if a.onFocus != nil {
+		a.onFocus(event.Focused)
 	}
 	if a.eventSource != nil {
 		a.eventSource.dispatchFocus(event.Focused)
@@ -1096,6 +1180,8 @@ func (a *App) classifyEvent(event *platform.Event, lastResize *platform.Event, s
 		}
 	case platform.EventClose:
 		a.windowCloseEvent(event)
+	case platform.EventFontScaleChanged:
+		a.RequestRedraw()
 	case platform.EventExpose:
 		// No X11 background pixmap — repaint revealed regions ourselves.
 		a.RequestRedraw()
@@ -1103,15 +1189,9 @@ func (a *App) classifyEvent(event *platform.Event, lastResize *platform.Event, s
 		a.handleFocusEvent(event)
 
 	case platform.EventKeyDown:
-		a.dispatchKeyEvent(event, true)
-		a.inputEvents = append(a.inputEvents, gpucontext.KeyEvent{
-			Key: event.Key, Mods: event.Mods, Pressed: true,
-		})
+		a.inputEvents = append(a.inputEvents, a.dispatchKeyEvent(event, true))
 	case platform.EventKeyUp:
-		a.dispatchKeyEvent(event, false)
-		a.inputEvents = append(a.inputEvents, gpucontext.KeyEvent{
-			Key: event.Key, Mods: event.Mods, Pressed: false,
-		})
+		a.inputEvents = append(a.inputEvents, a.dispatchKeyEvent(event, false))
 	case platform.EventChar:
 		a.dispatchCharEvent(event)
 		a.inputEvents = append(a.inputEvents, gpucontext.CharEvent{Char: event.Char})
@@ -1133,21 +1213,44 @@ func (a *App) classifyEvent(event *platform.Event, lastResize *platform.Event, s
 			Height:      event.Height,
 		})
 		a.RequestRedraw()
-	case platform.EventDragDrop:
-		if a.onFileDrop != nil {
-			a.onFileDrop(event.DragPaths, event.DragX, event.DragY)
-			a.RequestRedraw()
-		}
+	case platform.EventDragEnter, platform.EventDragMove, platform.EventDragLeave, platform.EventDragDrop:
+		a.dispatchDragEvent(event)
 	}
 	return lastResize, secondaryResizes
 }
 
-// dispatchKeyEvent handles EventKeyDown and EventKeyUp from the platform.
-func (a *App) dispatchKeyEvent(event *platform.Event, pressed bool) {
+// dispatchDragEvent hands an OS file drag event to its callback: OnDragEnter,
+// OnDragMove and OnDragLeave while the drag is in progress, OnDragDrop for
+// the drop. A step without a callback is ignored.
+func (a *App) dispatchDragEvent(event *platform.Event) {
+	switch {
+	case event.Type == platform.EventDragEnter && a.onDragEnter != nil:
+		a.onDragEnter(event.DragPaths, event.DragX, event.DragY)
+	case event.Type == platform.EventDragMove && a.onDragMove != nil:
+		a.onDragMove(event.DragX, event.DragY)
+	case event.Type == platform.EventDragLeave && a.onDragLeave != nil:
+		a.onDragLeave()
+	case event.Type == platform.EventDragDrop && a.onFileDrop != nil:
+		a.onFileDrop(event.DragPaths, event.DragX, event.DragY)
+	default:
+		return
+	}
+	a.RequestRedraw()
+}
+
+// dispatchKeyEvent handles EventKeyDown and EventKeyUp from the platform and
+// answers the KeyEvent it delivered to the event source and the input queue.
+// LayoutText is carried on a press only; the same KeyEvent goes to both.
+func (a *App) dispatchKeyEvent(event *platform.Event, pressed bool) gpucontext.KeyEvent {
+	ke := gpucontext.KeyEvent{Key: event.Key, Mods: event.Mods, Pressed: pressed}
+	if pressed {
+		ke.LayoutText = event.LayoutText()
+	}
 	w := a.windowManager.getByPlatformID(event.WindowID)
-	a.dispatchKeyToWindow(w, event.Key, event.Mods, pressed)
-	a.dispatchKeyToEventSource(event.Key, event.Mods, pressed)
-	a.dispatchKeyToInputState(event.Key, pressed)
+	a.dispatchKeyToWindow(w, ke.Key, ke.Mods, pressed)
+	a.dispatchKeyToEventSource(ke)
+	a.dispatchKeyToInputState(ke.Key, pressed)
+	return ke
 }
 
 func (a *App) dispatchKeyToWindow(w *Window, key gpucontext.Key, mods gpucontext.Modifiers, pressed bool) {
@@ -1162,14 +1265,14 @@ func (a *App) dispatchKeyToWindow(w *Window, key gpucontext.Key, mods gpucontext
 	}
 }
 
-func (a *App) dispatchKeyToEventSource(key gpucontext.Key, mods gpucontext.Modifiers, pressed bool) {
+func (a *App) dispatchKeyToEventSource(ke gpucontext.KeyEvent) {
 	if a.eventSource == nil {
 		return
 	}
-	if pressed {
-		a.eventSource.dispatchKeyPress(key, mods)
+	if ke.Pressed {
+		a.eventSource.dispatchKeyPress(ke)
 	} else {
-		a.eventSource.dispatchKeyRelease(key, mods)
+		a.eventSource.dispatchKeyRelease(ke)
 	}
 }
 
@@ -1186,11 +1289,20 @@ func (a *App) dispatchKeyToInputState(key gpucontext.Key, pressed bool) {
 // dispatchCharEvent handles EventChar from the platform.
 func (a *App) dispatchCharEvent(event *platform.Event) {
 	w := a.windowManager.getByPlatformID(event.WindowID)
-	if w != nil && w.onTextInput != nil {
-		w.onTextInput(string(event.Char))
+	windowListens := w != nil && w.onTextInput != nil
+	sourceListens := a.eventSource != nil && a.eventSource.onTextInput != nil
+	if !windowListens && !sourceListens {
+		return
 	}
-	if a.eventSource != nil {
-		a.eventSource.dispatchTextInput(string(event.Char))
+	text := asciiText(event.Char)
+	if text == "" {
+		text = string(event.Char)
+	}
+	if windowListens {
+		w.onTextInput(text)
+	}
+	if sourceListens {
+		a.eventSource.dispatchTextInput(text)
 	}
 }
 
@@ -1206,20 +1318,20 @@ func (a *App) dispatchIMEEvent(event *platform.Event) {
 	case platform.EventIMECompositionStart:
 		a.dispatchIMECompositionStart()
 	case platform.EventIMECompositionUpdate:
-		if event.IME != nil {
-			a.dispatchIMECompositionUpdate(event.IME.State)
+		if ime := event.IMEPayload(); ime != nil {
+			a.dispatchIMECompositionUpdate(ime.State)
 		}
 	case platform.EventIMECompositionEnd:
-		if event.IME != nil {
-			a.dispatchIMECompositionEnd(event.IME.Committed)
+		if ime := event.IMEPayload(); ime != nil {
+			a.dispatchIMECompositionEnd(ime.Committed)
 		}
 	case platform.EventIMECanceled:
 		a.dispatchIMECanceled()
 	case platform.EventIMEDisabled:
 		a.dispatchIMEDisabled()
 	case platform.EventIMEDeleteSurrounding:
-		if event.IME != nil {
-			a.dispatchIMEDeleteSurrounding(event.IME.Delete)
+		if ime := event.IMEPayload(); ime != nil {
+			a.dispatchIMEDeleteSurrounding(ime.Delete)
 		}
 	}
 }
@@ -1300,7 +1412,6 @@ func (a *App) windowCloseEvent(event *platform.Event) {
 
 	if isPrimary {
 		a.primaryWindow = nil
-		a.detachIMEWindow()
 		a.platWindow = nil
 		if a.renderer != nil {
 			a.renderer.primary = nil
@@ -1392,7 +1503,7 @@ func (a *App) renderFrameMultiThread() {
 	}
 
 	// Execute GPU operations on render thread.
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	a.onRenderThread(func() {
 		runInFramePool(func() {
 			a.renderFrameGPU(frames)
 		})
@@ -1402,6 +1513,10 @@ func (a *App) renderFrameMultiThread() {
 // renderFrameGPU performs GPU work for all visible windows.
 // Must run on the render thread inside runInFramePool on macOS.
 func (a *App) renderFrameGPU(frames []windowFrame) {
+	if a.renderer != nil {
+		a.renderer.setVSync(a.renderer.primary, a.VSync())
+	}
+
 	// Apply pending resize for the primary window (if still alive).
 	// Applied during live resize too (Rio pattern): the surface tracks the
 	// window every tick; resize() skips no-op reconfigures, and the Metal
@@ -1455,8 +1570,8 @@ func (a *App) renderFrameGPU(frames []windowFrame) {
 		// window (~27% of a core on X11, with no visible frames at all).
 		//
 		// Or a draw call did ask for the swapchain and could not have it
-		// (surface outdated, not yet configured). Demand-driven mode already
-		// consumed the invalidation, so that one does need another frame.
+		// (surface outdated, timed out, not yet configured). Demand-driven mode
+		// already consumed the invalidation, so that one does need another frame.
 		//
 		// ADR-067: overlay-only frame. If the composition texture still holds
 		// content from the previous frame (composView != nil) and an overlay
@@ -1481,11 +1596,7 @@ func (a *App) renderFrameGPU(frames []windowFrame) {
 		// stale). One retry only — looping can livelock a live resize; if still
 		// outdated, request another frame since nothing else reschedules on-demand.
 		if ws.frameStarted && a.renderer.endFrameForSurface(ws) {
-			ws.prepareLazyAcquire()
-			frame.onDraw(newContextForSurface(a.renderer, ws, ws.platWindow.ScaleFactor()))
-			if ws.frameStarted && a.renderer.endFrameForSurface(ws) {
-				a.RequestRedraw()
-			}
+			a.rerenderOutdated(ws, frame.onDraw)
 		}
 
 		// Self-sustaining debug overlay loop (ADR-066, Chromium pattern):
@@ -1528,6 +1639,20 @@ func (a *App) syncFrameSurfaceSize(ws *RenderTarget, physW, physH int) {
 	}
 	if ws.width != width || ws.height != height {
 		a.renderer.ResizeSurface(ws, physW, physH)
+	}
+}
+
+// rerenderOutdated draws a window once more after its present was outdated, and
+// asks for another frame if this one was not shown either.
+func (a *App) rerenderOutdated(ws *RenderTarget, onDraw func(*Context)) {
+	ws.prepareLazyAcquire()
+	onDraw(newContextForSurface(a.renderer, ws, ws.platWindow.ScaleFactor()))
+	owed := ws.acquireFailed // the re-render got no image
+	if ws.frameStarted {
+		owed = a.renderer.endFrameForSurface(ws)
+	}
+	if owed {
+		a.RequestRedraw()
 	}
 }
 
@@ -1621,7 +1746,7 @@ func (a *App) resizeSecondaryWindowsDuringModal() {
 	if len(resizes) == 0 {
 		return
 	}
-	a.renderLoop.RunOnRenderThreadVoid(func() {
+	a.onRenderThread(func() {
 		for _, r := range resizes {
 			r.ws.resize(r.w, r.h, a.renderer.device, a.renderer.adapter)
 		}
@@ -1735,7 +1860,9 @@ func (a *App) RequestRedraw() {
 }
 
 // StartAnimation signals that an animation is starting.
-// While any animation is active, the main loop renders at VSync rate.
+// While any animation is active, the main loop ticks OnUpdate at VSync rate;
+// call RequestRedraw (for example from OnUpdate) to draw a frame.
+// StartAnimation may be called before Run and from any goroutine.
 // Call Stop() on the returned token when the animation completes.
 func (a *App) StartAnimation() *AnimationToken {
 	token := a.animations.StartAnimation()
@@ -1886,7 +2013,11 @@ func (a *App) SetCursor(cursor gpucontext.CursorShape) {
 // Platform support:
 //   - Windows: Full support (ClipCursor + ShowCursor + SetCursorPos).
 //   - Linux/X11: Full support (XGrabPointer + XWarpPointer + invisible cursor).
-//   - Linux/Wayland: Stub (not yet implemented, requires pointer constraints protocol).
+//   - Linux/Wayland: zwp_pointer_constraints_v1 locks or confines the pointer,
+//     and zwp_relative_pointer_v1 reports the locked deltas. Wayland does not
+//     let a client warp the cursor, so a compositor without pointer
+//     constraints has no fallback: the mode stays Normal, which CursorMode
+//     reports.
 //   - macOS: Locked mode (NSCursor hide + CGWarpMouseCursorPosition to the window
 //     center + CGAssociateMouseAndMouseCursorPosition). The deltas are NSEvent
 //     deltaX/deltaY, which carry the system's pointer acceleration unless raw
@@ -1995,7 +2126,11 @@ func (a *App) HighContrast() bool {
 	return false
 }
 
-// FontScale returns the user's font size preference multiplier.
+// FontScale returns the text size that the person chose in the settings of the
+// system, 1 for the normal one: "Text size" on Windows, and what the desktop
+// portal tells on Linux, unless GDK_DPI_SCALE overrides it. It comes on top of
+// ScaleFactor, which has nothing of it. The window is drawn again when it
+// changes. macOS and browsers have no such setting, so it is 1 there.
 // Implements gpucontext.PlatformProvider.
 func (a *App) FontScale() float32 {
 	if a.manager != nil {
@@ -2184,7 +2319,7 @@ func (a *App) updateNativeMenu() {
 
 	// Add items from the main menu
 	if a.menu != nil {
-		allItems = append(allItems, a.convertMenuToPlatformItems(a.menu.Items)...)
+		allItems = append(allItems, convertMenuToPlatformItems(a.menu.Items)...)
 	}
 
 	// Add items from custom menus
@@ -2195,14 +2330,14 @@ func (a *App) updateNativeMenu() {
 		// To make it appear "next to File", it must be a MenuItem with a Submenu at the top level of NSMenu.
 		allItems = append(allItems, platform.MenuItem{
 			Title:   entry.menu.Title,
-			Submenu: a.convertMenuToPlatformItems(entry.menu.Items),
+			Submenu: convertMenuToPlatformItems(entry.menu.Items),
 		})
 	}
 
 	mgr.SetApplicationMenu(allItems)
 }
 
-func (a *App) convertMenuToPlatformItems(items []MenuItem) []platform.MenuItem {
+func convertMenuToPlatformItems(items []MenuItem) []platform.MenuItem {
 	res := make([]platform.MenuItem, len(items))
 	for i, it := range items {
 		res[i] = platform.MenuItem{
@@ -2213,7 +2348,7 @@ func (a *App) convertMenuToPlatformItems(items []MenuItem) []platform.MenuItem {
 			Role:      platform.MenuRole(it.Role),
 		}
 		if it.Submenu != nil {
-			res[i].Submenu = a.convertMenuToPlatformItems(it.Submenu.Items)
+			res[i].Submenu = convertMenuToPlatformItems(it.Submenu.Items)
 		}
 	}
 	return res
@@ -2502,6 +2637,8 @@ func gpucontextKeyToInputKey(key gpucontext.Key) input.Key {
 		return input.KeyScrollLock
 	case gpucontext.KeyNumLock:
 		return input.KeyNumLock
+	case gpucontext.KeyPrintScreen:
+		return input.KeyPrintScreen
 	case gpucontext.KeyPause:
 		return input.KeyPause
 	case gpucontext.KeyCancel:
@@ -2530,4 +2667,21 @@ func gpucontextButtonToInputButton(button gpucontext.Button) input.MouseButton {
 		// buttonNumber 5+) must not count as a left click.
 		return input.MouseButtonCount
 	}
+}
+
+// asciiCharacters holds every ASCII character in order, so asciiText can
+// answer each one as a substring that shares its memory.
+const asciiCharacters = "\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0b\x0c\r\x0e\x0f" +
+	"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f" +
+	" !\"#$%&'()*+,-./0123456789:;<=>?" +
+	"@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_" +
+	"`abcdefghijklmnopqrstuvwxyz{|}~\x7f"
+
+// asciiText answers the one-character string of an ASCII rune without
+// allocating, and "" for any other rune, whose string must be made.
+func asciiText(char rune) string {
+	if char < 0 || char >= 0x80 {
+		return ""
+	}
+	return asciiCharacters[char : char+1]
 }

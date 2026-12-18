@@ -6,6 +6,8 @@
 *.dll
 *.so
 *.dylib
+/examples/ime-check/ime-check
+/examples/mandelbrot/mandelbrot
 
 # Logs
 *.log

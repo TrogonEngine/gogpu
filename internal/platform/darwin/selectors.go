@@ -161,19 +161,18 @@ var selectors struct {
 	setDisplaySyncEnabled   SEL
 
 	// NSEvent
-	eventType                   SEL
-	locationInWindow            SEL
-	modifierFlags               SEL
-	keyCode                     SEL
-	characters                  SEL
-	charactersIgnoringModifiers SEL
-	isARepeat                   SEL
-	buttonNumber                SEL
-	scrollingDeltaX             SEL
-	scrollingDeltaY             SEL
-	hasPreciseScrollingDeltas   SEL
-	deltaX                      SEL
-	deltaY                      SEL
+	eventType                 SEL
+	locationInWindow          SEL
+	modifierFlags             SEL
+	keyCode                   SEL
+	characters                SEL
+	isARepeat                 SEL
+	buttonNumber              SEL
+	scrollingDeltaX           SEL
+	scrollingDeltaY           SEL
+	hasPreciseScrollingDeltas SEL
+	deltaX                    SEL
+	deltaY                    SEL
 
 	// NSEvent - scroll gesture phases (macOS trackpad)
 	phase         SEL // NSEventPhase bitmask for active gesture
@@ -232,9 +231,9 @@ var selectors struct {
 	setTabbingIdentifier SEL
 
 	// Window size constraints
-	setMinSize     SEL
-	setMaxSize     SEL
-	setContentSize SEL
+	setContentMinSize SEL
+	setContentMaxSize SEL
+	setContentSize    SEL
 
 	// NSDragging protocol (drag-and-drop)
 	draggingLocation        SEL
@@ -432,7 +431,6 @@ func initSelectors() {
 		selectors.modifierFlags = RegisterSelector("modifierFlags")
 		selectors.keyCode = RegisterSelector("keyCode")
 		selectors.characters = RegisterSelector("characters")
-		selectors.charactersIgnoringModifiers = RegisterSelector("charactersIgnoringModifiers")
 		selectors.isARepeat = RegisterSelector("isARepeat")
 		selectors.buttonNumber = RegisterSelector("buttonNumber")
 		selectors.scrollingDeltaX = RegisterSelector("scrollingDeltaX")
@@ -502,8 +500,8 @@ func initSelectors() {
 		selectors.setTabbingIdentifier = RegisterSelector("setTabbingIdentifier:")
 
 		// Window size constraints
-		selectors.setMinSize = RegisterSelector("setMinSize:")
-		selectors.setMaxSize = RegisterSelector("setMaxSize:")
+		selectors.setContentMinSize = RegisterSelector("setContentMinSize:")
+		selectors.setContentMaxSize = RegisterSelector("setContentMaxSize:")
 		selectors.setContentSize = RegisterSelector("setContentSize:")
 
 		// NSDragging protocol (drag-and-drop)

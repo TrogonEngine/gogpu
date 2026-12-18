@@ -4,9 +4,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/gogpu/gogpu/gpu/types"
 	"github.com/gogpu/gputypes"
-	"github.com/gogpu/wgpu"
+	wgpu "github.com/trogonengine/gpu"
+	"github.com/trogonengine/platform/gpu/types"
 )
 
 var errTestRenderer = errors.New("renderer test error")
@@ -156,11 +156,11 @@ func TestNewHeadlessRendererValidationAndCleanup(t *testing.T) {
 		},
 		initAdapterDevice: func(*Renderer) error { return errTestRenderer },
 	}
-	if renderer, err := newHeadlessRendererWithRuntime([]types.GraphicsAPI{types.GraphicsAPIGLES}, runtime); !errors.Is(err, errTestRenderer) || renderer != nil {
+	if renderer, err := newHeadlessRendererWithRuntime([]types.GraphicsAPI{types.GraphicsAPIVulkan}, runtime); !errors.Is(err, errTestRenderer) || renderer != nil {
 		t.Fatalf("adapter failure = renderer %v, error %v", renderer, err)
 	}
-	if gotAPI != types.GraphicsAPIGLES {
-		t.Fatalf("explicit graphics API = %v, want GLES", gotAPI)
+	if gotAPI != types.GraphicsAPIVulkan {
+		t.Fatalf("explicit graphics API = %v, want Vulkan", gotAPI)
 	}
 
 	runtime.initAdapterDevice = func(*Renderer) error { return nil }
@@ -329,5 +329,60 @@ func TestOptionalDeviceFeatures(t *testing.T) {
 				t.Fatalf("request = %+v, want features %#x with default limits", desc, tc.want)
 			}
 		})
+	}
+}
+
+func TestHeadlessRendererReportsFormat(t *testing.T) {
+	r, err := NewHeadlessRenderer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		r.Destroy()
+		r.ReleaseInstance()
+	})
+	if got := r.Format(); got != r.surfaceFormat || got == 0 {
+		t.Fatalf("Format() = %v, want the renderer's format %v", got, r.surfaceFormat)
+	}
+}
+
+// GLES needs a window surface for its device: headless rejects it up front.
+func TestHeadlessRendererRejectsGLES(t *testing.T) {
+	called := false
+	runtime := headlessRuntime{
+		initInstance:      func(*Renderer, types.GraphicsAPI) error { called = true; return nil },
+		initAdapterDevice: func(*Renderer) error { return nil },
+	}
+	r, err := newHeadlessRendererWithRuntime([]types.GraphicsAPI{types.GraphicsAPIGLES}, runtime)
+	if err == nil || r != nil || called {
+		t.Fatalf("GLES headless = renderer %v, error %v, instance created %v; want an early error", r, err, called)
+	}
+}
+
+// TestFeatureNames checks that a failed device request names the features,
+// not their mask: an app reads from it which request to drop.
+func TestFeatureNames(t *testing.T) {
+	for _, c := range []struct {
+		set  gputypes.Features
+		want string
+	}{
+		{0, "none"},
+		{gputypes.Features(gputypes.FeatureIndirectFirstInstance), "IndirectFirstInstance"},
+		{gputypes.Features(gputypes.FeatureIndirectFirstInstance | gputypes.FeatureShaderF16), "IndirectFirstInstance, ShaderF16"},
+		{gputypes.Features(gputypes.FeatureDepthClipControl) | 1<<63, "DepthClipControl, 0x8000000000000000"},
+	} {
+		if got := featureNames(c.set); got != c.want {
+			t.Errorf("featureNames(%#x) = %q, want %q", uint64(c.set), got, c.want)
+		}
+	}
+}
+
+func TestRequiredAndOptionalDeviceFeatures(t *testing.T) {
+	const required = gputypes.Features(gputypes.FeatureTimestampQuery)
+	const optional = gputypes.Features(gputypes.FeatureTextureCompressionBC)
+	const missing = gputypes.Features(gputypes.FeatureMultiDrawIndirect)
+	r := &Renderer{requiredFeatures: required, optionalFeatures: optional | missing}
+	if desc := r.deviceDescriptor(optional); desc == nil || desc.RequiredFeatures != required|optional {
+		t.Fatalf("device request = %+v, want all required and only supported optional features", desc)
 	}
 }
