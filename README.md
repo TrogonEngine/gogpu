@@ -6,7 +6,9 @@ Open windows, handle input and present frames in Go without cgo. The package nam
 
 ## Install
 
-Use Go 1.27 or later. Run this command inside your Go module.
+**Requirements:** Go 1.27 or newer
+
+Run this command inside your Go module.
 
 ```sh
 go get github.com/trogonengine/platform@main
