@@ -43,13 +43,9 @@ func registerWindowDelegateClass() (Class, error) {
 			if win == nil {
 				return 1
 			}
-			win.mu.Lock()
-			defer win.mu.Unlock()
-
-			if win.onClose != nil && !win.onClose() {
+			if !win.requestClose() {
 				return 0
 			}
-			win.shouldClose = true
 			return 1
 		},
 	)
@@ -153,4 +149,21 @@ func getWindowFromDelegate(delegate ID) *Window {
 		return nil
 	}
 	return val.(*Window)
+}
+
+// requestClose asks the close handler whether the window may close and
+// records the answer. The handler runs without w.mu held, so it may call
+// the window's methods.
+func (w *Window) requestClose() bool {
+	w.mu.Lock()
+	onClose := w.onClose
+	w.mu.Unlock()
+
+	if onClose != nil && !onClose() {
+		return false
+	}
+	w.mu.Lock()
+	w.shouldClose = true
+	w.mu.Unlock()
+	return true
 }

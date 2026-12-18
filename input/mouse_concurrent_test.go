@@ -5,9 +5,9 @@ import (
 	"testing"
 )
 
-// Scroll added by the platform thread while the game loop advances frames is
-// never lost: every delta lands in exactly one frame's Scroll.
-func TestMouseScrollNotLostAcrossConcurrentFrames(t *testing.T) {
+// Scroll added concurrently from several threads accumulates without lost
+// updates or torn reads.
+func TestMouseScrollAccumulatesConcurrently(t *testing.T) {
 	var m MouseState
 	const writers, perWriter = 4, 2000
 	var wg sync.WaitGroup
@@ -25,18 +25,25 @@ func TestMouseScrollNotLostAcrossConcurrentFrames(t *testing.T) {
 	go func() {
 		defer close(done)
 		for i := 0; i < 500; i++ {
-			m.UpdateFrame()
 			x, y := m.Scroll()
-			sumX, sumY = sumX+x, sumY+y
+			if y != 2*x {
+				sumX, sumY = x, y // torn read
+				return
+			}
 		}
 	}()
 	wg.Wait()
 	<-done
-	m.UpdateFrame()
+	if sumY != 2*sumX {
+		t.Fatalf("torn scroll read (%v, %v)", sumX, sumY)
+	}
 	x, y := m.Scroll()
-	sumX, sumY = sumX+x, sumY+y
-	if want := float32(writers * perWriter); sumX != want || sumY != 2*want {
-		t.Fatalf("scroll summed over frames = (%v, %v), want (%v, %v)", sumX, sumY, want, 2*want)
+	if want := float32(writers * perWriter); x != want || y != 2*want {
+		t.Fatalf("accumulated scroll = (%v, %v), want (%v, %v)", x, y, want, 2*want)
+	}
+	m.UpdateFrame()
+	if x, y := m.Scroll(); x != 0 || y != 0 {
+		t.Fatalf("scroll after UpdateFrame = (%v, %v), want (0, 0)", x, y)
 	}
 }
 

@@ -82,10 +82,17 @@ type waylandWindow struct {
 	pendingScrollNotches [2]float64
 
 	// Cursor shape cache — avoids redundant set_shape protocol messages.
-	currentCursor int // last cursorID set via SetCursor (-1 = unset)
+	currentCursor int // shape last sent to the compositor (-1 = unset or hidden)
+	// requestedCursor is the shape the application asked for; it is shown
+	// again when the pointer re-enters or leaves locked mode.
+	requestedCursor int
 
 	// Cursor mode (0=normal, 1=locked, 2=confined)
 	cursorMode int
+
+	// touches are the touch points currently down, by wl_touch id: touch up
+	// carries no position, and cancel ends every point (guarded by pointerMu).
+	touches map[int32]*waylandTouch
 
 	// rawMouseMotion selects the unaccelerated relative-pointer deltas for
 	// locked-mode PointerMove events (guarded by pointerMu).
@@ -127,8 +134,11 @@ type waylandPlatform struct {
 	mu sync.Mutex
 
 	// Wakeup pipe for cross-goroutine WakeUp → WaitEvents unblocking.
-	// [0]=read, [1]=write. Created with O_NONBLOCK|O_CLOEXEC.
+	// [0]=read, [1]=write. Created with O_NONBLOCK|O_CLOEXEC. wakeMu keeps
+	// Destroy from closing the write end under a concurrent WakeUp, which
+	// could then write into whatever file reused the descriptor.
 	wakePipe [2]int
+	wakeMu   sync.Mutex
 
 	// Single C libwayland connection — owns everything.
 	libwl *wayland.LibwaylandHandle
@@ -235,6 +245,7 @@ func (p *x11Platform) Init() error {
 	p.inner = x11.NewPlatform()
 	p.wakeCh = make(chan struct{}, 1)
 	p.menu = newLinuxMenuState()
+	p.menu.attachMainLoop(p.WakeUp)
 	return nil
 }
 
@@ -300,7 +311,7 @@ func (p *x11Platform) CreateWindow(config Config) (PlatformWindow, error) {
 func translateX11Event(event x11.PlatformEvent, inner *x11.Platform, windowID WindowID) Event {
 	switch event.Type {
 	case x11.EventTypeClose:
-		return Event{Type: EventClose, WindowID: windowID}
+		return Event{Type: EventClose, WindowID: windowID, Forced: event.Forced}
 	case x11.EventTypeResize:
 		// X11 reports physical pixel dimensions. Compute logical size from scale factor.
 		physW := event.Width
@@ -359,6 +370,11 @@ func translateX11Event(event x11.PlatformEvent, inner *x11.Platform, windowID Wi
 // then — non-blocking, one at a time — each secondary window's independent
 // connection.
 func (p *x11Platform) PollEvents() Event {
+	// Menu actions clicked since the last poll run here, on the main thread.
+	if p.menu != nil {
+		p.menu.runPending()
+	}
+
 	if e := translateX11Event(p.inner.PollEvents(), p.inner, p.primaryWindowID); e.Type != EventNone {
 		return e
 	}
@@ -594,7 +610,10 @@ func (w *x11PlatformWindow) IsFullscreen() bool {
 
 func (w *x11PlatformWindow) SetHeaderAlignment(_ int) {} // X11 title bar is compositor-controlled
 
-func (w *x11PlatformWindow) Close() { w.inner().CloseWindow() }
+func (w *x11PlatformWindow) Close() {
+	w.inner().CloseWindow()
+	w.platform.WakeUp() // deliver the queued close event from WaitEvents
+}
 
 func (w *x11PlatformWindow) Show() {
 	if err := w.inner().MapWindow(); err != nil {
@@ -781,7 +800,10 @@ func (w *waylandPlatformWindow) RequestSize(width, height int) {
 
 func (w *waylandPlatformWindow) PrepareFrame() PrepareFrameResult {
 	scale := w.ScaleFactor()
-	if libwl := w.libwayland(); libwl != nil && scale > 1.0 {
+	// Keep the viewport destination at the logical size at every scale: a
+	// window moved from a 1.25x to a 1x output and then resized must not keep
+	// the old destination.
+	if libwl := w.libwayland(); libwl != nil {
 		lw, lh := w.LogicalSize()
 		libwl.SetViewportDestination(int32(lw), int32(lh))
 	}
@@ -999,6 +1021,7 @@ func (p *waylandPlatform) Init() error {
 		return fmt.Errorf("wayland: wakeup pipe: %w", err)
 	}
 	p.menu = newLinuxMenuState()
+	p.menu.attachMainLoop(p.WakeUp) // menu actions run on the main loop
 
 	// Create timerfd for key repeat (BUG-INPUT-006: GLFW/winit pattern).
 	// Integrated into unix.Poll — repeat events generated on main thread,
@@ -1461,18 +1484,14 @@ func (p *waylandPlatform) setupInputCallbacks() {
 			w.pointerX = x
 			w.pointerY = y
 			w.pointerIn = true
-			lastCursor := w.currentCursor
 			w.currentCursor = -1 // invalidate cache — compositor resets cursor on enter
 			w.pointerMu.Unlock()
 
 			// Wayland requires the client to explicitly set the cursor after
 			// wl_pointer.enter; without this the pointer becomes invisible.
-			// Restore the last known shape, falling back to the default arrow (0).
-			// GLFW applies the same fix at wl_window.c:1322.
-			if lastCursor < 0 {
-				lastCursor = 0
-			}
-			p.SetCursor(lastCursor)
+			// GLFW applies the same fix at wl_window.c:1322. A locked
+			// pointer stays hidden.
+			p.applyCursor()
 
 			w.dispatchPointerEvent(gpucontext.PointerEvent{
 				Type:        gpucontext.PointerEnter,
@@ -1642,9 +1661,9 @@ func (p *waylandPlatform) setupInputCallbacks() {
 			// Dispatch character input on key press only.
 			// No modifier filtering: xkbcommon handles AltGr (Level3) correctly,
 			// and filtering out Alt blocks AltGr combos (e.g., AltGr+, -> <<).
-			// Control characters (r < 32) are filtered instead (GLFW pattern).
+			// Control characters (C0, DEL, C1) are filtered instead (GLFW pattern).
 			if pressed {
-				if r := w.keycodeToRune(key); r >= 32 {
+				if r := w.keycodeToRune(key); x11.IsTextRune(r) {
 					w.queueEvent(Event{Type: EventChar, Char: r})
 				}
 			}
@@ -1676,62 +1695,23 @@ func (p *waylandPlatform) setupInputCallbacks() {
 
 		// Touch events
 		OnTouchDown: func(serial, timeMs uint32, id int32, x, y float64) {
-			w.dispatchPointerEvent(gpucontext.PointerEvent{
-				Type:        gpucontext.PointerDown,
-				PointerID:   int(id) + 2,
-				X:           x,
-				Y:           y,
-				Pressure:    0.5,
-				Width:       1,
-				Height:      1,
-				PointerType: gpucontext.PointerTypeTouch,
-				IsPrimary:   id == 0,
-				Button:      gpucontext.ButtonLeft,
-				Buttons:     gpucontext.ButtonsLeft,
-				Modifiers:   w.getModifiers(),
-				Timestamp:   w.eventTimestamp(),
-			})
+			t := w.touchDown(id, x, y)
+			w.dispatchPointerEvent(w.touchEvent(gpucontext.PointerDown, id, t))
 		},
 		OnTouchUp: func(serial, timeMs uint32, id int32) {
-			w.dispatchPointerEvent(gpucontext.PointerEvent{
-				Type:        gpucontext.PointerUp,
-				PointerID:   int(id) + 2,
-				Pressure:    0,
-				Width:       1,
-				Height:      1,
-				PointerType: gpucontext.PointerTypeTouch,
-				IsPrimary:   id == 0,
-				Button:      gpucontext.ButtonLeft,
-				Buttons:     gpucontext.ButtonsNone,
-				Modifiers:   w.getModifiers(),
-				Timestamp:   w.eventTimestamp(),
-			})
+			if t, ok := w.touchUp(id); ok {
+				w.dispatchPointerEvent(w.touchEvent(gpucontext.PointerUp, id, t))
+			}
 		},
 		OnTouchMotion: func(timeMs uint32, id int32, x, y float64) {
-			w.dispatchPointerEvent(gpucontext.PointerEvent{
-				Type:        gpucontext.PointerMove,
-				PointerID:   int(id) + 2,
-				X:           x,
-				Y:           y,
-				Pressure:    0.5,
-				Width:       1,
-				Height:      1,
-				PointerType: gpucontext.PointerTypeTouch,
-				IsPrimary:   id == 0,
-				Button:      gpucontext.ButtonNone,
-				Buttons:     gpucontext.ButtonsLeft,
-				Modifiers:   w.getModifiers(),
-				Timestamp:   w.eventTimestamp(),
-			})
+			if t, ok := w.touchMove(id, x, y); ok {
+				w.dispatchPointerEvent(w.touchEvent(gpucontext.PointerMove, id, t))
+			}
 		},
 		OnTouchCancel: func() {
-			w.dispatchPointerEvent(gpucontext.PointerEvent{
-				Type:        gpucontext.PointerLeave,
-				PointerID:   2,
-				PointerType: gpucontext.PointerTypeTouch,
-				IsPrimary:   true,
-				Timestamp:   w.eventTimestamp(),
-			})
+			for id, t := range w.touchCancel() {
+				w.dispatchPointerEvent(w.touchEvent(gpucontext.PointerCancel, id, t))
+			}
 		},
 
 		// Pointer constraint events
@@ -1753,6 +1733,14 @@ func (p *waylandPlatform) setupInputCallbacks() {
 			w.eventMu.Unlock()
 			w.queueEvent(Event{Type: EventClose, WindowID: p.primaryWindowID})
 			p.WakeUp() // unblock WaitEvents so main loop sees shouldClose
+		},
+		// The compositor decides the toplevel states; IsMaximized,
+		// IsFullscreen and the Maximize/SetFullscreen toggles follow it.
+		OnToplevelState: func(maximized, fullscreen bool) {
+			w.eventMu.Lock()
+			w.maximized = maximized
+			w.fullscreen = fullscreen
+			w.eventMu.Unlock()
 		},
 		OnConfigure: func(width, height int32, activated bool) {
 			logger().Debug("wayland toplevel.configure", "rawW", width, "rawH", height, "activated", activated)
@@ -2156,7 +2144,7 @@ func (w *waylandWindow) processRepeatTimer() {
 	// Generate repeat events on main thread — xkb access is safe here.
 	for range repeats {
 		w.dispatchKeyEvent(gpuKey, mods, true)
-		if r := w.keycodeToRune(evdevKey); r >= 32 {
+		if r := w.keycodeToRune(evdevKey); x11.IsTextRune(r) {
 			w.queueEvent(Event{Type: EventChar, Char: r})
 		}
 	}
@@ -2826,6 +2814,9 @@ func evdevKeycodeToRune(keycode uint32, shift, capsLock bool) rune {
 // PollEvents dequeues one at a time. Ring buffer (ADR-031).
 func (p *waylandPlatform) PollEvents() Event {
 	w := p.primary
+	if p.menu != nil {
+		p.menu.runPending()
+	}
 
 	// First, drain queued events (from previous dispatch).
 	if e, ok := w.events.Pop(); ok {
@@ -2856,7 +2847,7 @@ func (p *waylandPlatform) PollEvents() Event {
 			w.eventMu.Lock()
 			w.shouldClose = true
 			w.eventMu.Unlock()
-			w.queueEvent(Event{Type: EventClose, WindowID: p.primaryWindowID})
+			w.queueEvent(Event{Type: EventClose, WindowID: p.primaryWindowID, Forced: true})
 		}
 
 		// Dispatch CSD events (separate queue, read by DispatchDefaultQueue above)
@@ -2997,11 +2988,7 @@ func (p *waylandPlatform) Destroy() {
 	}
 
 	// Close wakeup pipe (process-level)
-	if p.wakePipe[0] != 0 {
-		_ = unix.Close(p.wakePipe[0])
-		_ = unix.Close(p.wakePipe[1])
-		p.wakePipe = [2]int{}
-	}
+	p.closeWakePipe()
 
 	// Close C libwayland connection (owns all Wayland objects)
 	if p.libwl != nil {
@@ -3062,10 +3049,106 @@ func (p *waylandPlatform) WaitEvents() {
 	drainPipe(p.wakePipe[0])
 }
 
+// waylandTouch is one touch point that is down.
+type waylandTouch struct {
+	x, y    float64
+	primary bool
+}
+
+// touchDown records a new touch point. As in Pointer Events, only a touch
+// that starts when no other is down is primary.
+func (w *waylandWindow) touchDown(id int32, x, y float64) waylandTouch {
+	w.pointerMu.Lock()
+	defer w.pointerMu.Unlock()
+	if w.touches == nil {
+		w.touches = make(map[int32]*waylandTouch)
+	}
+	t := &waylandTouch{x: x, y: y, primary: len(w.touches) == 0}
+	w.touches[id] = t
+	return *t
+}
+
+func (w *waylandWindow) touchMove(id int32, x, y float64) (waylandTouch, bool) {
+	w.pointerMu.Lock()
+	defer w.pointerMu.Unlock()
+	t, ok := w.touches[id]
+	if !ok {
+		return waylandTouch{}, false
+	}
+	t.x, t.y = x, y
+	return *t, true
+}
+
+// touchUp ends a touch point and returns where it was last seen.
+func (w *waylandWindow) touchUp(id int32) (waylandTouch, bool) {
+	w.pointerMu.Lock()
+	defer w.pointerMu.Unlock()
+	t, ok := w.touches[id]
+	if !ok {
+		return waylandTouch{}, false
+	}
+	delete(w.touches, id)
+	return *t, true
+}
+
+// touchCancel ends every touch point.
+func (w *waylandWindow) touchCancel() map[int32]waylandTouch {
+	w.pointerMu.Lock()
+	defer w.pointerMu.Unlock()
+	ended := make(map[int32]waylandTouch, len(w.touches))
+	for id, t := range w.touches {
+		ended[id] = *t
+	}
+	clear(w.touches)
+	return ended
+}
+
+// touchEvent builds the pointer event for touch point id.
+func (w *waylandWindow) touchEvent(typ gpucontext.PointerEventType, id int32, t waylandTouch) gpucontext.PointerEvent {
+	ev := gpucontext.PointerEvent{
+		Type:        typ,
+		PointerID:   int(id) + 2,
+		X:           t.x,
+		Y:           t.y,
+		Width:       1,
+		Height:      1,
+		PointerType: gpucontext.PointerTypeTouch,
+		IsPrimary:   t.primary,
+		Modifiers:   w.getModifiers(),
+		Timestamp:   w.eventTimestamp(),
+	}
+	switch typ {
+	case gpucontext.PointerDown:
+		ev.Pressure, ev.Button, ev.Buttons = 0.5, gpucontext.ButtonLeft, gpucontext.ButtonsLeft
+	case gpucontext.PointerMove:
+		ev.Pressure, ev.Buttons = 0.5, gpucontext.ButtonsLeft
+	case gpucontext.PointerUp:
+		ev.Button = gpucontext.ButtonLeft
+	}
+	return ev
+}
+
+// closeWakePipe closes the wakeup pipe; later WakeUp calls do nothing.
+func (p *waylandPlatform) closeWakePipe() {
+	p.wakeMu.Lock()
+	defer p.wakeMu.Unlock()
+	if p.wakePipe[0] != 0 {
+		_ = unix.Close(p.wakePipe[0])
+		_ = unix.Close(p.wakePipe[1])
+		p.wakePipe = [2]int{}
+	}
+}
+
 // WakeUp unblocks WaitEvents from any goroutine.
 // Writing a single byte to the pipe wakes up unix.Poll immediately.
 // Safe from any goroutine — pipe writes <= PIPE_BUF (4096 on Linux) are atomic.
+// After Destroy it does nothing: descriptor 0 is the zero value, not a pipe.
 func (p *waylandPlatform) WakeUp() {
+	p.wakeMu.Lock()
+	defer p.wakeMu.Unlock()
+	if p.wakePipe[1] == 0 {
+		return
+	}
 	_, _ = unix.Write(p.wakePipe[1], []byte{0})
 }
 
@@ -3127,23 +3210,41 @@ func (p *waylandPlatform) ScaleFactor() float64 {
 // Falls back to no-op if the compositor does not support the protocol.
 // Caches current shape to avoid redundant protocol messages (winit PR #1116 pattern).
 func (p *waylandPlatform) SetCursor(cursorID int) {
-	if p.libwl == nil || !p.libwl.HasCursorShape() {
-		return
-	}
 	w := p.primary
 	if w == nil {
 		return
 	}
-	w.pointerMu.RLock()
-	current := w.currentCursor
-	w.pointerMu.RUnlock()
-	if cursorID == current {
+	w.pointerMu.Lock()
+	w.requestedCursor = cursorID
+	w.pointerMu.Unlock()
+	p.applyCursor()
+}
+
+// applyCursor shows the requested cursor shape, or hides the cursor while
+// the pointer is locked.
+func (p *waylandPlatform) applyCursor() {
+	w := p.primary
+	if p.libwl == nil || w == nil {
 		return
 	}
-	serial := p.libwl.PointerEnterSerial()
-	p.libwl.SetCursorShape(cursorID, serial)
 	w.pointerMu.Lock()
-	w.currentCursor = cursorID
+	shape, current, locked := w.requestedCursor, w.currentCursor, w.cursorMode == 1
+	if locked {
+		w.currentCursor = -1
+	}
+	w.pointerMu.Unlock()
+
+	serial := p.libwl.PointerEnterSerial()
+	if locked {
+		p.libwl.HideCursor(serial)
+		return
+	}
+	if shape == current || !p.libwl.HasCursorShape() {
+		return
+	}
+	p.libwl.SetCursorShape(shape, serial)
+	w.pointerMu.Lock()
+	w.currentCursor = shape
 	w.pointerMu.Unlock()
 }
 
@@ -3184,8 +3285,8 @@ func (p *waylandPlatform) SetCursorMode(mode int) {
 			return
 		}
 
-		// Lock pointer to surface (persistent lifetime=1 for auto re-lock on focus)
-		if err := p.libwl.LockPointer(surface, pointer, 1); err != nil {
+		// Persistent: the compositor re-locks when the surface regains focus.
+		if err := p.libwl.LockPointer(surface, pointer, wayland.PointerConstraintLifetimePersistent); err != nil {
 			logger().Warn("wayland: lock_pointer failed", "err", err)
 			return
 		}
@@ -3197,12 +3298,10 @@ func (p *waylandPlatform) SetCursorMode(mode int) {
 			}
 		}
 
-		// Hide cursor: set_cursor with NULL surface
-		p.libwl.HideCursor(p.libwl.PointerEnterSerial())
-
 		w.pointerMu.Lock()
 		w.cursorMode = 1
 		w.pointerMu.Unlock()
+		p.applyCursor() // hides it
 
 	case 2: // Confined — cursor visible but confined to surface bounds
 		if !p.libwl.HasPointerConstraints() {
@@ -3210,8 +3309,7 @@ func (p *waylandPlatform) SetCursorMode(mode int) {
 			return
 		}
 
-		// Confine pointer to surface (persistent lifetime=1)
-		if err := p.libwl.ConfinePointer(surface, pointer, 1); err != nil {
+		if err := p.libwl.ConfinePointer(surface, pointer, wayland.PointerConstraintLifetimePersistent); err != nil {
 			logger().Warn("wayland: confine_pointer failed", "err", err)
 			return
 		}
@@ -3219,14 +3317,13 @@ func (p *waylandPlatform) SetCursorMode(mode int) {
 		w.pointerMu.Lock()
 		w.cursorMode = 2
 		w.pointerMu.Unlock()
+		p.applyCursor() // shows it again after locked mode
 
-	default: // Normal (0) — release all constraints, show cursor
-		// Constraints already released by releasePointerConstraints above.
-		// Cursor restoration happens automatically when the compositor processes
-		// the constraint destroy and the pointer re-enters the surface.
+	default: // Normal (0) — constraints were released above; show the cursor
 		w.pointerMu.Lock()
 		w.cursorMode = 0
 		w.pointerMu.Unlock()
+		p.applyCursor()
 	}
 
 	// Flush to send all protocol requests immediately

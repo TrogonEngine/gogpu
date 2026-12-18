@@ -34,7 +34,7 @@ const (
 	wmKeydown          = 0x0100
 	wmKeyup            = 0x0101
 	wmChar             = 0x0102
-	wmSysChar          = 0x0106 // System char (AltGr on European keyboards)
+	wmSysChar          = 0x0106 // Character of an Alt+key combination
 	wmUnichar          = 0x0109 // Unicode char from third-party IME
 	unicodeNochar      = 0xFFFF // WM_UNICHAR sentinel: "do you support WM_UNICHAR?"
 	wmSysKeydown       = 0x0104 // System key down (Alt, F10)
@@ -954,10 +954,19 @@ func (p *windowsPlatform) createWindowWin32(config Config) (*win32Window, error)
 			swpNoMove|swpNoZOrder|swpNoActivate)
 	}
 
+	// The id, platform and size limits are set before the window is
+	// registered: the frameless SetWindowPos below already delivers WM_SIZE
+	// and WM_GETMINMAXINFO, whose events and limits must be this window's.
 	w := &win32Window{
 		hwnd:      windows.HWND(hwnd),
+		id:        NewWindowID(),
+		platform:  p,
 		width:     config.Width,
 		height:    config.Height,
+		minWidth:  config.MinWidth,
+		minHeight: config.MinHeight,
+		maxWidth:  config.MaxWidth,
+		maxHeight: config.MaxHeight,
 		frameless: config.Frameless,
 		startTime: time.Now(),
 	}
@@ -1021,12 +1030,6 @@ func (p *windowsPlatform) CreateWindow(config Config) (PlatformWindow, error) {
 	if err != nil {
 		return nil, err
 	}
-	w.id = NewWindowID()
-	w.platform = p
-	w.minWidth = config.MinWidth
-	w.minHeight = config.MinHeight
-	w.maxWidth = config.MaxWidth
-	w.maxHeight = config.MaxHeight
 	if p.primary == nil {
 		p.primary = w
 		// Apply any menu registered via SetApplicationMenu before the window existed.
@@ -1229,32 +1232,8 @@ func (w *win32Window) RequestSize(width, height int) {
 		procShowWindow.Call(uintptr(w.hwnd), swRestore)
 	}
 
-	// Scale logical DIP to physical pixels.
-	dpi := dpiForWindow(uintptr(w.hwnd))
-	scale := float64(dpi) / 96.0
-	physW := int32(float64(width) * scale)
-	physH := int32(float64(height) * scale)
-
-	// Add window frame to get outer dimensions.
-	style, _, _ := procGetWindowLongPtrW.Call(uintptr(w.hwnd), gwlStyle)
-	outerRect := rect{left: 0, top: 0, right: physW, bottom: physH}
-	adjustWindowRectForDpi(&outerRect, style, dpi)
-
-	outerW := uintptr(outerRect.right - outerRect.left)
-	outerH := uintptr(outerRect.bottom - outerRect.top)
-	if w.frameless {
-		// JBR: WM_NCCALCSIZE removes the top NC area (title bar + top frame
-		// + padded border) and folds it into the client area, but
-		// AdjustWindowRect still included it in the outer height. Subtract it
-		// here so the client area matches the requested logical size.
-		cyCaption, _, _ := procGetSystemMetrics.Call(smCYCaption)
-		cyFrame, _, _ := procGetSystemMetrics.Call(smCYSizeFrame)
-		cyPadded, _, _ := procGetSystemMetrics.Call(smCXPaddedBorder)
-		topNC := cyCaption + cyFrame + cyPadded
-		if topNC < outerH {
-			outerH -= topNC
-		}
-	}
+	outW, outH := w.outerSizeForClient(width, height)
+	outerW, outerH := uintptr(outW), uintptr(outH)
 
 	procSetWindowPos.Call(uintptr(w.hwnd), 0, 0, 0,
 		outerW, outerH,
@@ -1351,6 +1330,40 @@ var _ PlatformManager = (*windowsPlatform)(nil)
 // Init implements PlatformManager.Init — process-level initialization only.
 func (p *windowsPlatform) Init() error {
 	return p.initProcess()
+}
+
+// outerSizeForClient converts a logical client size in DIP to the physical
+// outer window size at the window's DPI, frame included.
+func (w *win32Window) outerSizeForClient(width, height int) (int32, int32) {
+	dpi := dpiForWindow(uintptr(w.hwnd))
+	physW, physH := logicalToPhysical(width, height, dpi)
+
+	style, _, _ := procGetWindowLongPtrW.Call(uintptr(w.hwnd), gwlStyle)
+	outerRect := rect{left: 0, top: 0, right: physW, bottom: physH}
+	adjustWindowRectForDpi(&outerRect, style, dpi)
+
+	outerW := outerRect.right - outerRect.left
+	outerH := outerRect.bottom - outerRect.top
+	if w.frameless {
+		// JBR: WM_NCCALCSIZE removes the top NC area (title bar + top frame
+		// + padded border) and folds it into the client area, but
+		// AdjustWindowRect still included it in the outer height. Subtract it
+		// here so the client area matches the requested logical size.
+		cyCaption, _, _ := procGetSystemMetrics.Call(smCYCaption)
+		cyFrame, _, _ := procGetSystemMetrics.Call(smCYSizeFrame)
+		cyPadded, _, _ := procGetSystemMetrics.Call(smCXPaddedBorder)
+		topNC := int32(cyCaption + cyFrame + cyPadded)
+		if topNC < outerH {
+			outerH -= topNC
+		}
+	}
+	return outerW, outerH
+}
+
+// logicalToPhysical scales a logical size in DIP to physical pixels at dpi.
+func logicalToPhysical(width, height int, dpi uint32) (int32, int32) {
+	scale := float64(dpi) / 96.0
+	return int32(float64(width) * scale), int32(float64(height) * scale)
 }
 
 func (w *win32Window) updateSize() {
@@ -2917,17 +2930,25 @@ func wndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) uintptr 
 		w.sizeMu.RLock()
 		minW, minH, maxW, maxH := w.minWidth, w.minHeight, w.maxWidth, w.maxHeight
 		w.sizeMu.RUnlock()
-		if minW > 0 {
-			mmi.ptMinTrackSize.x = int32(minW)
+		// The limits are logical client sizes; MINMAXINFO takes physical
+		// outer sizes.
+		if minW > 0 || minH > 0 {
+			outW, outH := w.outerSizeForClient(minW, minH)
+			if minW > 0 {
+				mmi.ptMinTrackSize.x = outW
+			}
+			if minH > 0 {
+				mmi.ptMinTrackSize.y = outH
+			}
 		}
-		if minH > 0 {
-			mmi.ptMinTrackSize.y = int32(minH)
-		}
-		if maxW > 0 {
-			mmi.ptMaxTrackSize.x = int32(maxW)
-		}
-		if maxH > 0 {
-			mmi.ptMaxTrackSize.y = int32(maxH)
+		if maxW > 0 || maxH > 0 {
+			outW, outH := w.outerSizeForClient(maxW, maxH)
+			if maxW > 0 {
+				mmi.ptMaxTrackSize.x = outW
+			}
+			if maxH > 0 {
+				mmi.ptMaxTrackSize.y = outH
+			}
 		}
 		return 0
 
@@ -3379,6 +3400,12 @@ func wndProc(hwnd windows.HWND, message uint32, wParam, lParam uintptr) uintptr 
 		// wParam is a UTF-16 code unit -- supplementary characters (emoji, CJK)
 		// arrive as two consecutive messages: high surrogate then low surrogate.
 		// Pattern: GLFW 3.4 win32_window.c + Ebiten textinput_windows.go
+		if message == wmSysChar {
+			// Alt+key is a shortcut, not text, as GLFW treats it. AltGr
+			// characters arrive as WM_CHAR.
+			w.highSurrogate = 0
+			return 0
+		}
 		codeUnit := uint16(wParam)
 		// A committed IME result may echo back as WM_CHAR after the composition
 		// ended; it was already delivered through EventIMECompositionEnd.

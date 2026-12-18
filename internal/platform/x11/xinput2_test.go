@@ -160,44 +160,43 @@ func TestParseGenericEventInParseEvent(t *testing.T) {
 
 func TestParseXIDeviceEvent(t *testing.T) {
 	// Build a minimal XIDeviceEvent for XI_TouchBegin
-	// 32 (header) + 64 (fixed) + 0 (buttons) + 0 (valuators) = 96 bytes
-	buf := make([]byte, 96)
+	// 16 (GenericEvent header) + 64 (device fields), no buttons or valuators = 80 bytes
+	buf := make([]byte, xiDeviceEventFixedSize)
 
-	// GenericEvent header (32 bytes)
+	// GenericEvent header (16 bytes)
 	buf[0] = EventGenericEvent                             // type
 	buf[1] = 131                                           // extension
 	binary.LittleEndian.PutUint16(buf[2:4], 10)            // sequence
-	binary.LittleEndian.PutUint32(buf[4:8], 16)            // length: (96-32)/4 = 16
+	binary.LittleEndian.PutUint32(buf[4:8], 12)            // length: (80-32)/4 = 12
 	binary.LittleEndian.PutUint16(buf[8:10], XITouchBegin) // evtype
 	binary.LittleEndian.PutUint16(buf[10:12], 2)           // deviceID
 	binary.LittleEndian.PutUint32(buf[12:16], 1000)        // time
-	// bytes 16-31: padding/reserved (zeros)
 
-	// Fixed payload at offset 32 (64 bytes)
-	binary.LittleEndian.PutUint32(buf[32:36], 42)    // detail (touch ID)
-	binary.LittleEndian.PutUint32(buf[36:40], 0x100) // root window
-	binary.LittleEndian.PutUint32(buf[40:44], 0x200) // event window
-	binary.LittleEndian.PutUint32(buf[44:48], 0)     // child window
+	// Device fields at offset 16 (64 bytes)
+	binary.LittleEndian.PutUint32(buf[16:20], 42)    // detail (touch ID)
+	binary.LittleEndian.PutUint32(buf[20:24], 0x100) // root window
+	binary.LittleEndian.PutUint32(buf[24:28], 0x200) // event window
+	binary.LittleEndian.PutUint32(buf[28:32], 0)     // child window
 
 	// FP1616 coordinates: 400.5 = 0x01908000, 300.25 = 0x012C4000
-	binary.LittleEndian.PutUint32(buf[48:52], 0x01908000) // root_x = 400.5
-	binary.LittleEndian.PutUint32(buf[52:56], 0x012C4000) // root_y = 300.25
-	binary.LittleEndian.PutUint32(buf[56:60], 0x00C80000) // event_x = 200.0
-	binary.LittleEndian.PutUint32(buf[60:64], 0x00960000) // event_y = 150.0
+	binary.LittleEndian.PutUint32(buf[32:36], 0x01908000) // root_x = 400.5
+	binary.LittleEndian.PutUint32(buf[36:40], 0x012C4000) // root_y = 300.25
+	binary.LittleEndian.PutUint32(buf[40:44], 0x00C80000) // event_x = 200.0
+	binary.LittleEndian.PutUint32(buf[44:48], 0x00960000) // event_y = 150.0
 
-	binary.LittleEndian.PutUint16(buf[64:66], 0)                       // buttons_len
-	binary.LittleEndian.PutUint16(buf[66:68], 0)                       // valuators_len
-	binary.LittleEndian.PutUint16(buf[68:70], 5)                       // sourceid
-	binary.LittleEndian.PutUint16(buf[70:72], 0)                       // pad0
-	binary.LittleEndian.PutUint32(buf[72:76], XITouchEmulatingPointer) // flags
+	binary.LittleEndian.PutUint16(buf[48:50], 0)                       // buttons_len
+	binary.LittleEndian.PutUint16(buf[50:52], 0)                       // valuators_len
+	binary.LittleEndian.PutUint16(buf[52:54], 5)                       // sourceid
+	binary.LittleEndian.PutUint16(buf[54:56], 0)                       // pad0
+	binary.LittleEndian.PutUint32(buf[56:60], XITouchEmulatingPointer) // flags
 
-	// Modifier info (16 bytes at offset 76)
-	binary.LittleEndian.PutUint32(buf[76:80], 0)   // base_mods
-	binary.LittleEndian.PutUint32(buf[80:84], 0)   // latched_mods
-	binary.LittleEndian.PutUint32(buf[84:88], 0)   // locked_mods
-	binary.LittleEndian.PutUint32(buf[88:92], 0x4) // effective_mods (Control)
+	// Modifier info (16 bytes at offset 60)
+	binary.LittleEndian.PutUint32(buf[60:64], 0)   // base_mods
+	binary.LittleEndian.PutUint32(buf[64:68], 0)   // latched_mods
+	binary.LittleEndian.PutUint32(buf[68:72], 0)   // locked_mods
+	binary.LittleEndian.PutUint32(buf[72:76], 0x4) // effective_mods (Control)
 
-	// Group info (4 bytes at offset 92)
+	// Group info (4 bytes at offset 76)
 	// zeros
 
 	ge := &GenericEvent{
@@ -263,7 +262,7 @@ func TestParseXIDeviceEvent_WithValuators(t *testing.T) {
 	buttonsLen := uint16(1)   // 4 bytes
 	valuatorsLen := uint16(1) // 4 bytes
 	numAxisValues := 2        // 2 set bits in valuator mask
-	totalSize := 32 + 64 + int(buttonsLen)*4 + int(valuatorsLen)*4 + numAxisValues*8
+	totalSize := xiDeviceEventFixedSize + int(buttonsLen)*4 + int(valuatorsLen)*4 + numAxisValues*8
 	buf := make([]byte, totalSize)
 
 	// GenericEvent header
@@ -273,15 +272,15 @@ func TestParseXIDeviceEvent_WithValuators(t *testing.T) {
 	binary.LittleEndian.PutUint16(buf[8:10], XITouchUpdate)
 	binary.LittleEndian.PutUint16(buf[10:12], 3) // deviceID
 
-	// Fixed payload at offset 32
-	binary.LittleEndian.PutUint32(buf[32:36], 7)          // detail (touch ID)
-	binary.LittleEndian.PutUint32(buf[56:60], 0x00640000) // event_x = 100.0
-	binary.LittleEndian.PutUint32(buf[60:64], 0x00C80000) // event_y = 200.0
-	binary.LittleEndian.PutUint16(buf[64:66], buttonsLen)
-	binary.LittleEndian.PutUint16(buf[66:68], valuatorsLen)
+	// Device fields at offset 16
+	binary.LittleEndian.PutUint32(buf[16:20], 7)          // detail (touch ID)
+	binary.LittleEndian.PutUint32(buf[40:44], 0x00640000) // event_x = 100.0
+	binary.LittleEndian.PutUint32(buf[44:48], 0x00C80000) // event_y = 200.0
+	binary.LittleEndian.PutUint16(buf[48:50], buttonsLen)
+	binary.LittleEndian.PutUint16(buf[50:52], valuatorsLen)
 
-	// Variable part starts at offset 96 (32 + 64)
-	varStart := 96
+	// Variable part starts after the fixed fields
+	varStart := xiDeviceEventFixedSize
 
 	// Buttons mask (4 bytes)
 	buf[varStart] = 0x02 // button 1 pressed
@@ -333,13 +332,26 @@ func TestParseXIDeviceEvent_WithValuators(t *testing.T) {
 
 func TestParseXIDeviceEvent_TooShort(t *testing.T) {
 	ge := &GenericEvent{
-		Data: make([]byte, 50), // less than 96 minimum
+		Data: make([]byte, 50), // less than the 80-byte fixed part
 	}
 
 	c := &Connection{byteOrder: LSBFirst}
 	_, err := c.ParseXIDeviceEvent(ge)
 	if err == nil {
 		t.Error("ParseXIDeviceEvent: expected error for short buffer, got nil")
+	}
+}
+
+func TestParseXIDeviceEvent_TruncatedValuators(t *testing.T) {
+	// One valuator mask unit with a set bit, but no room for its FP3232 value.
+	buf := make([]byte, xiDeviceEventFixedSize+4)
+	buf[0] = EventGenericEvent
+	binary.LittleEndian.PutUint16(buf[50:52], 1) // valuators_len
+	buf[xiDeviceEventFixedSize] = 0x01
+
+	c := &Connection{byteOrder: LSBFirst}
+	if _, err := c.ParseXIDeviceEvent(&GenericEvent{Data: buf}); err == nil {
+		t.Error("ParseXIDeviceEvent: expected error for missing axis values, got nil")
 	}
 }
 

@@ -92,7 +92,24 @@ func (p *Platform) handlePropertyNotify(w *x11Window, e *PropertyNotifyEvent) Pl
 			on = wmStateIsIconic(p.conn.byteOrder, data)
 		} else {
 			on = atomListHas(p.conn.byteOrder, data, p.atoms.NetWMStateHidden)
+			p.noteNetWMState(w, data)
 		}
+	} else if source == minimizedByNetWMState {
+		p.noteNetWMState(w, nil)
 	}
 	return w.setMinimizedBy(source, on)
+}
+
+// noteNetWMState records the fullscreen and maximized states from the
+// window's _NET_WM_STATE atoms (nil when the property was deleted), so they
+// follow window manager shortcuts and buttons too.
+func (p *Platform) noteNetWMState(w *x11Window, data []byte) {
+	bo := p.conn.byteOrder
+	fullscreen := atomListHas(bo, data, p.atoms.NetWMStateFullscreen)
+	maximized := atomListHas(bo, data, p.atoms.NetWMStateMaximizedVert) &&
+		atomListHas(bo, data, p.atoms.NetWMStateMaximizedHorz)
+	w.eventMu.Lock()
+	w.fullscreen = fullscreen
+	w.maximized = maximized
+	w.eventMu.Unlock()
 }

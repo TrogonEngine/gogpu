@@ -46,7 +46,7 @@ func (a *gpuContextAdapter) SurfaceFormat() gputypes.TextureFormat {
 	if a.renderer == nil {
 		return gputypes.TextureFormatUndefined
 	}
-	return allowedSurfaceFormat(a.renderer.primary.format)
+	return allowedSurfaceFormat(a.renderer.Format())
 }
 
 // Adapter returns the GPU adapter as gpucontext.Adapter opaque handle.
@@ -231,8 +231,5 @@ func (a *App) GPUContextProvider() gpucontext.DeviceProvider {
 	if a.renderer == nil {
 		return nil
 	}
-	if a.tracker == nil {
-		a.tracker = &resourceTracker{}
-	}
-	return &gpuContextAdapter{renderer: a.renderer, tracker: a.tracker, app: a}
+	return &gpuContextAdapter{renderer: a.renderer, tracker: a.resourceTracker(), app: a}
 }

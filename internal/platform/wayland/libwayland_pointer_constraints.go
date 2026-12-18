@@ -287,8 +287,18 @@ func (h *LibwaylandHandle) HasRelativePointerManager() bool {
 	return h.relativePointerMgr != 0
 }
 
+// zwp_pointer_constraints_v1.lifetime values.
+const (
+	// PointerConstraintLifetimeOneshot ends the constraint once it is
+	// deactivated (for example when the surface loses focus).
+	PointerConstraintLifetimeOneshot uint32 = 1
+	// PointerConstraintLifetimePersistent re-activates the constraint when
+	// its conditions hold again.
+	PointerConstraintLifetimePersistent uint32 = 2
+)
+
 // LockPointer creates a zwp_locked_pointer_v1, locking the pointer to the surface.
-// lifetime: 0 = oneshot (unlocks on deactivation), 1 = persistent (re-locks on focus).
+// lifetime is a PointerConstraintLifetime value.
 // Destroys any existing locked pointer first.
 func (h *LibwaylandHandle) LockPointer(surface, pointer uintptr, lifetime uint32) error {
 	if h.pointerConstraintsMgr == 0 {
@@ -335,7 +345,7 @@ func (h *LibwaylandHandle) LockPointer(surface, pointer uintptr, lifetime uint32
 }
 
 // ConfinePointer creates a zwp_confined_pointer_v1, confining the pointer to the surface.
-// lifetime: 0 = oneshot, 1 = persistent.
+// lifetime is a PointerConstraintLifetime value.
 // Destroys any existing confined pointer first.
 func (h *LibwaylandHandle) ConfinePointer(surface, pointer uintptr, lifetime uint32) error {
 	if h.pointerConstraintsMgr == 0 {

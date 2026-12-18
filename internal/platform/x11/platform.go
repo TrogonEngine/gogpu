@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -68,6 +69,10 @@ type PlatformEvent struct {
 	Width   int
 	Height  int
 	Focused bool // for focus events: true = gained, false = lost
+
+	// Forced marks an EventTypeClose that cannot be vetoed: the window was
+	// destroyed or the connection failed.
+	Forced bool
 
 	// Keyboard (EventTypeKeyDown, EventTypeKeyUp)
 	Key  gpucontext.Key
@@ -137,7 +142,8 @@ type x11Window struct {
 
 	// Frameless window state
 	frameless       bool
-	fullscreen      bool
+	fullscreen      bool // from _NET_WM_STATE (guarded by eventMu)
+	maximized       bool // from _NET_WM_STATE (guarded by eventMu)
 	hitTestCallback func(x, y float64) gpucontext.HitTestResult
 
 	callbackMu sync.RWMutex
@@ -227,6 +233,18 @@ type Platform struct {
 	clipboardText  string     // locally stored clipboard content
 	ownsClipboard  bool       // true if we are the CLIPBOARD selection owner
 	clipboardReady bool       // signaled by SelectionNotify handler during read
+	// clipboardOwnTime is the timestamp CLIPBOARD ownership was taken with;
+	// a SelectionClear older than it belongs to an earlier ownership.
+	clipboardOwnTime Timestamp
+
+	// sizeLimits are the window's logical min (width, height) and max
+	// (width, height) sizes; 0 means none. WM_NORMAL_HINTS carries all four
+	// at once, in physical pixels.
+	sizeLimits [4]int
+
+	// lastEventTime is the server time of the latest timestamped input
+	// event. ICCCM forbids CurrentTime for selection requests.
+	lastEventTime atomic.Uint32
 
 	// XDND (X Drag-and-Drop) protocol atoms. Nil if init failed (non-fatal).
 	xdnd *xdndAtoms
@@ -445,10 +463,9 @@ func (p *Platform) Init(config Config) error {
 		}
 	}
 
-	// Set fullscreen if requested (non-fatal, will fail if WM doesn't support EWMH)
-	if config.Fullscreen {
-		_ = conn.SetFullscreen(window, true, atoms)
-	}
+	// Fullscreen at startup was requested through _NET_WM_STATE in
+	// applyWindowProperties; the window manager's PropertyNotify confirms it.
+	w.fullscreen = config.Fullscreen
 
 	// Mark window as configured
 	w.configured = true
@@ -481,6 +498,7 @@ func (p *Platform) Init(config Config) error {
 	refinedScale := p.queryScaleFactor()
 	if refinedScale != p.scaleFactor && refinedScale != 1.0 {
 		p.scaleFactor = refinedScale
+		p.applySizeHints(window) // the limits are scaled
 	}
 	if p.scaleFactor != 1.0 {
 		logger().Info("x11 DPI scale", "factor", p.scaleFactor)
@@ -492,14 +510,6 @@ func (p *Platform) Init(config Config) error {
 		logger().Warn("XDND init failed, drag-and-drop unavailable", "error", err)
 	} else if err := p.setXdndAware(window); err != nil {
 		logger().Warn("XdndAware set failed", "error", err)
-	}
-
-	// Enable detectable auto-repeat to suppress spurious KeyRelease events
-	// during key repeat. Without this, X11 sends KeyRelease+KeyPress pairs
-	// for each repeat, making it impossible to distinguish real release from repeat.
-	// ADR-033: Key Repeat.
-	if xlib != nil {
-		p.setDetectableAutoRepeat()
 	}
 
 	if xlib != nil {
@@ -539,10 +549,28 @@ func (p *Platform) applyWindowProperties(conn *Connection, window ResourceID, at
 		}
 		_ = conn.SetMotifWMHints(window, hints, atoms)
 	}
-	if config.MinWidth > 0 || config.MinHeight > 0 || config.MaxWidth > 0 || config.MaxHeight > 0 {
-		_ = conn.SetWMSizeHints(window, config.MinWidth, config.MinHeight, config.MaxWidth, config.MaxHeight)
+	p.sizeLimits = [4]int{config.MinWidth, config.MinHeight, config.MaxWidth, config.MaxHeight}
+	p.applySizeHints(window)
+	// Fullscreen at startup: a window that is not mapped yet takes
+	// _NET_WM_STATE as a property, not a client message (EWMH).
+	if config.Fullscreen && atoms.NetWMState != AtomNone && atoms.NetWMStateFullscreen != AtomNone {
+		state := NewEncoder(conn.byteOrder)
+		state.PutUint32(uint32(atoms.NetWMStateFullscreen))
+		_ = conn.ChangeProperty(window, atoms.NetWMState, AtomAtom, 32, PropModeReplace, state.Bytes())
 	}
 	return nil
+}
+
+// applySizeHints writes the min and max sizes, scaled to physical pixels,
+// to WM_NORMAL_HINTS.
+func (p *Platform) applySizeHints(window ResourceID) {
+	l := p.sizeLimits
+	if p.conn == nil || l == [4]int{} {
+		return
+	}
+	scale := p.ScaleFactor()
+	phys := func(v int) int { return int(float64(v)*scale + 0.5) }
+	_ = p.conn.SetWMSizeHints(window, phys(l[0]), phys(l[1]), phys(l[2]), phys(l[3]))
 }
 
 // ScaleFactor returns the DPI scale factor detected during Init.
@@ -561,6 +589,15 @@ func (p *Platform) ScaleFactor() float64 {
 func (p *Platform) physicalToLogical(x, y float64) (float64, float64) {
 	if scale := p.ScaleFactor(); scale > 1.0 {
 		return x / scale, y / scale
+	}
+	return x, y
+}
+
+// logicalToPhysical is the inverse of physicalToLogical, for positions the
+// X server takes in physical pixels (WarpPointer).
+func (p *Platform) logicalToPhysical(x, y float64) (float64, float64) {
+	if scale := p.ScaleFactor(); scale > 1.0 {
+		return x * scale, y * scale
 	}
 	return x, y
 }
@@ -943,7 +980,7 @@ func (p *Platform) PollEvents() PlatformEvent {
 			w.eventMu.Lock()
 			w.shouldClose = true
 			w.eventMu.Unlock()
-			w.queueEvent(PlatformEvent{Type: EventTypeClose})
+			w.queueEvent(PlatformEvent{Type: EventTypeClose, Forced: true})
 			break
 		}
 
@@ -992,6 +1029,7 @@ func (p *Platform) handleEvent(event Event) PlatformEvent {
 	// For Phase 1 (single-window), all events go to primary.
 	// Phase 2 will look up window from event's Window field.
 	w := p.primary
+	p.noteEventTime(event)
 
 	switch e := event.(type) {
 	case *ConfigureNotifyEvent:
@@ -1035,7 +1073,7 @@ func (p *Platform) handleEvent(event Event) PlatformEvent {
 			w.eventMu.Lock()
 			w.shouldClose = true
 			w.eventMu.Unlock()
-			return PlatformEvent{Type: EventTypeClose}
+			return PlatformEvent{Type: EventTypeClose, Forced: true}
 		}
 
 	case *ExposeEvent:
@@ -1081,8 +1119,10 @@ func (p *Platform) handleEvent(event Event) PlatformEvent {
 
 		// Emit focus event only for meaningful focus changes.
 		// Filter out NotifyPointer (5) and NotifyPointerRoot (6) which are noise,
-		// and only accept NotifyNormal mode (0) to avoid spurious events from grabs.
-		if e.Detail != 5 && e.Detail != 6 && e.Mode == 0 {
+		// and the NotifyGrab/NotifyUngrab modes, which only say a keyboard
+		// grab started or ended. NotifyWhileGrabbed is a real focus change
+		// made while the keyboard is grabbed (e.g. by a WM's Alt+Tab).
+		if e.Detail != 5 && e.Detail != 6 && focusModeIsChange(e.Mode) {
 			return PlatformEvent{Type: EventTypeFocus, Focused: true}
 		}
 
@@ -1091,7 +1131,7 @@ func (p *Platform) handleEvent(event Event) PlatformEvent {
 		p.handleFocusOut(w)
 
 		// Emit focus event with same filtering as FocusIn.
-		if e.Detail != 5 && e.Detail != 6 && e.Mode == 0 {
+		if e.Detail != 5 && e.Detail != 6 && focusModeIsChange(e.Mode) {
 			return PlatformEvent{Type: EventTypeFocus, Focused: false}
 		}
 
@@ -1131,15 +1171,18 @@ func (p *Platform) handleMotionNotify(w *x11Window, e *MotionNotifyEvent) {
 	w.modifiers = extractModifiers(e.State)
 	w.eventMu.Unlock()
 
-	// In locked mode, compute delta from center and warp back
+	// In locked mode, compute delta from center and warp back. The center
+	// is in physical pixels, like the event: compare there, then report the
+	// delta in logical units.
 	if cursorMode == 1 {
-		deltaX := x - centerX
-		deltaY := y - centerY
+		physDX := float64(e.EventX) - centerX
+		physDY := float64(e.EventY) - centerY
 
 		// Skip the warp-back event (delta=0)
-		if deltaX == 0 && deltaY == 0 {
+		if physDX == 0 && physDY == 0 {
 			return
 		}
+		deltaX, deltaY := p.physicalToLogical(physDX, physDY)
 
 		// Warp cursor back to center
 		_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0,
@@ -1184,6 +1227,9 @@ func (p *Platform) handleButtonPress(w *x11Window, e *ButtonPressEvent) {
 		if frameless && cb != nil {
 			result := cb(x, y)
 			if dir, ok := hitTestToMoveResizeDirection(result); ok {
+				// The press gave us an implicit pointer grab; EWMH requires
+				// releasing it so the window manager can grab the pointer.
+				_ = p.conn.UngrabPointer(e.Time)
 				// Send _NET_WM_MOVERESIZE to the window manager.
 				// data: [x_root, y_root, direction, button, source_indication]
 				_ = p.conn.SendClientMessage(w.window, p.conn.RootWindow(),
@@ -1361,6 +1407,9 @@ func (p *Platform) handleGenericEvent(w *x11Window, ge *GenericEvent) {
 		if err != nil {
 			return
 		}
+		// XI2 reports physical pixels, like the core pointer events, which
+		// handleMotionNotify and friends convert to logical DIP.
+		dev.EventX, dev.EventY = p.physicalToLogical(dev.EventX, dev.EventY)
 		w.handleXITouchEvent(dev)
 	case XIRawMotion:
 		raw, err := p.conn.ParseXIRawEvent(ge)
@@ -1585,27 +1634,29 @@ func (w *x11Window) handleXITouchEvent(e *XIDeviceEvent) {
 	var pointerType gpucontext.PointerEventType
 
 	w.eventMu.Lock()
+	if e.EventType == XITouchBegin && !w.hasPrimary {
+		w.primaryTouch = e.Detail
+		w.hasPrimary = true
+	}
+	// Decided before XITouchEnd clears it, so the primary touch's PointerUp
+	// is primary too.
+	isPrimary := w.hasPrimary && w.primaryTouch == e.Detail
 	switch e.EventType {
 	case XITouchBegin:
 		pointerType = gpucontext.PointerDown
 		w.activeTouches[e.Detail] = true
-		if !w.hasPrimary {
-			w.primaryTouch = e.Detail
-			w.hasPrimary = true
-		}
 	case XITouchUpdate:
 		pointerType = gpucontext.PointerMove
 	case XITouchEnd:
 		pointerType = gpucontext.PointerUp
 		delete(w.activeTouches, e.Detail)
-		if w.hasPrimary && w.primaryTouch == e.Detail {
+		if isPrimary {
 			w.hasPrimary = false
 		}
 	default:
 		w.eventMu.Unlock()
 		return
 	}
-	isPrimary := w.hasPrimary && w.primaryTouch == e.Detail
 	mods := w.modifiers
 	w.eventMu.Unlock()
 
@@ -1718,18 +1769,22 @@ func (p *Platform) SetTitle(title string) {
 	_ = p.conn.SetWindowTitle(p.primary.window, title, p.atoms)
 }
 
+// SetMinSize sets the minimum logical content size; the maximum is kept.
 func (p *Platform) SetMinSize(width, height int) {
 	if p.primary == nil || p.conn == nil {
 		return
 	}
-	_ = p.conn.SetWMSizeHints(p.primary.window, width, height, 0, 0)
+	p.sizeLimits[0], p.sizeLimits[1] = width, height
+	p.applySizeHints(p.primary.window)
 }
 
+// SetMaxSize sets the maximum logical content size; the minimum is kept.
 func (p *Platform) SetMaxSize(width, height int) {
 	if p.primary == nil || p.conn == nil {
 		return
 	}
-	_ = p.conn.SetWMSizeHints(p.primary.window, 0, 0, width, height)
+	p.sizeLimits[2], p.sizeLimits[3] = width, height
+	p.applySizeHints(p.primary.window)
 }
 
 // RequestSize resizes the window's content area to the given logical size.
@@ -1855,55 +1910,6 @@ func (p *Platform) Destroy() {
 	p.keymap = nil
 }
 
-// setDetectableAutoRepeat calls XkbSetDetectableAutoRepeat to suppress
-// spurious KeyRelease events during key repeat (ADR-033).
-// Without this, X11 sends a KeyRelease immediately before each synthetic
-// KeyPress during repeat, making it impossible to distinguish a real
-// key release from a repeat-related one.
-func (p *Platform) setDetectableAutoRepeat() {
-	if p.xlib == nil || p.xlib.display == 0 {
-		return
-	}
-
-	// XkbSetDetectableAutoRepeat(Display*, Bool detectable, Bool* supported_rtrn) -> Bool
-	sym, err := ffi.GetSymbol(p.xlib.lib, "XkbSetDetectableAutoRepeat")
-	if err != nil || sym == nil {
-		logger().Debug("XkbSetDetectableAutoRepeat not available", "err", err)
-		return
-	}
-
-	// Prepare CIF: (Display*, Bool, Bool*) -> Bool
-	// In X11: Bool = int (4 bytes), Display* = ptr
-	var cif types.CallInterface
-	if err := ffi.PrepareCallInterface(&cif, types.DefaultCall,
-		types.SInt32TypeDescriptor, // return Bool
-		[]*types.TypeDescriptor{
-			types.PointerTypeDescriptor, // Display*
-			types.SInt32TypeDescriptor,  // Bool detectable
-			types.PointerTypeDescriptor, // Bool* supported_rtrn
-		}); err != nil {
-		logger().Debug("XkbSetDetectableAutoRepeat: failed to prepare CIF", "err", err)
-		return
-	}
-
-	detectable := int32(1) // True — enable detectable auto-repeat
-	var supported int32
-	var result int32
-	display := p.xlib.display
-	args := [3]unsafe.Pointer{
-		unsafe.Pointer(&display),
-		unsafe.Pointer(&detectable),
-		unsafe.Pointer(&supported),
-	}
-	_, _ = ffi.CallFunction(&cif, sym, unsafe.Pointer(&result), args[:])
-
-	if supported != 0 {
-		logger().Info("XkbSetDetectableAutoRepeat enabled")
-	} else {
-		logger().Debug("XkbSetDetectableAutoRepeat: server does not support detectable auto-repeat")
-	}
-}
-
 // dispatchPointerEvent pushes a pointer event to the event queue.
 func (w *x11Window) dispatchPointerEvent(ev gpucontext.PointerEvent) {
 	var evType EventType
@@ -1952,13 +1958,14 @@ func (p *Platform) handleKeyEvent(w *x11Window, keycode uint8, state uint16, pre
 	w.modifiers = mods
 	w.eventMu.Unlock()
 
-	// X11 keycodes are evdev keycodes offset by 8
-	key := x11KeycodeToKey(keycode)
-	if key == gpucontext.KeyUnknown {
-		return
+	// X11 keycodes are evdev keycodes offset by 8. A key without a Key
+	// value (ABNT2 /?, some vendor keys) still types its text and still
+	// feeds Compose; it only has no KeyDown/KeyUp of its own.
+	if key := x11KeycodeToKey(keycode); key != gpucontext.KeyUnknown {
+		w.dispatchKeyEvent(key, mods, pressed)
 	}
-
-	w.dispatchKeyEvent(key, mods, pressed)
+	// ISO_Level3_Shift (AltGr) sets Mod5 on standard XKB layouts.
+	level3 := state&x11ModMod5 != 0
 
 	// Evdev keycode for xkbcommon: X11 keycode - 8
 	evdevKey := uint32(keycode) - 8
@@ -1992,7 +1999,7 @@ func (p *Platform) handleKeyEvent(w *x11Window, keycode uint8, state uint16, pre
 		// their wire-protocol mapping first avoids translating with an unrelated
 		// client-host layout.
 		if preferServerKeymap {
-			dispatched = dispatchServerKeymapText(w, keymap, keycode, mods, group)
+			dispatched = dispatchServerKeymapText(w, keymap, keycode, mods, group, level3)
 		}
 
 		// Primary: xkbcommon (handles AltGr/Level3 and all layouts correctly).
@@ -2002,7 +2009,7 @@ func (p *Platform) handleKeyEvent(w *x11Window, keycode uint8, state uint16, pre
 			s := xkbState.KeyGetUtf8(evdevKey)
 			if s != "" {
 				for _, r := range s {
-					if r >= 32 {
+					if IsTextRune(r) {
 						w.queueEvent(PlatformEvent{Type: EventTypeChar, Char: r})
 						dispatched = true
 					}
@@ -2014,9 +2021,42 @@ func (p *Platform) handleKeyEvent(w *x11Window, keycode uint8, state uint16, pre
 		// Covers cases where xkb_keymap_new_from_names(NULL) doesn't include
 		// the user's configured layouts (e.g., Russian via desktop settings).
 		if !dispatched {
-			dispatchServerKeymapText(w, keymap, keycode, mods, group)
+			dispatchServerKeymapText(w, keymap, keycode, mods, group, level3)
 		}
 	}
+}
+
+// noteEventTime records the server time of timestamped user-input events.
+func (p *Platform) noteEventTime(event Event) {
+	var t Timestamp
+	switch e := event.(type) {
+	case *KeyPressEvent:
+		t = e.Time
+	case *KeyReleaseEvent:
+		t = e.Time
+	case *ButtonPressEvent:
+		t = e.Time
+	case *ButtonReleaseEvent:
+		t = e.Time
+	case *MotionNotifyEvent:
+		t = e.Time
+	case *EnterNotifyEvent:
+		t = e.Time
+	case *LeaveNotifyEvent:
+		t = e.Time
+	case *PropertyNotifyEvent:
+		t = e.Time
+	}
+	if t != 0 {
+		p.lastEventTime.Store(uint32(t))
+	}
+}
+
+// IsTextRune reports whether a key's character is text to insert rather than
+// a control code: C0 controls, DEL (sent by the Delete key) and C1 controls
+// are not.
+func IsTextRune(r rune) bool {
+	return r >= 0x20 && (r < 0x7f || r >= 0xa0)
 }
 
 // dispatchComposedText feeds a pressed key's keysym to xkbcommon's compose
@@ -2025,7 +2065,7 @@ func (p *Platform) handleKeyEvent(w *x11Window, keycode uint8, state uint16, pre
 func dispatchComposedText(w *x11Window, xkbState *xkbcommon.Handle, keysym Keysym) bool {
 	composed, taken := xkbState.FeedCompose(uint32(keysym))
 	for _, r := range composed {
-		if r >= 32 {
+		if IsTextRune(r) {
 			w.queueEvent(PlatformEvent{Type: EventTypeChar, Char: r})
 		}
 	}
@@ -2038,15 +2078,22 @@ func dispatchServerKeymapText(
 	keycode uint8,
 	mods gpucontext.Modifiers,
 	group int,
+	level3 bool,
 ) bool {
 	if keymap == nil {
 		return false
 	}
+	// Ctrl and Super make shortcuts, not text (xkbcommon's path yields
+	// control codes for them, which IsTextRune drops). AltGr is Mod5 on X11,
+	// not Ctrl+Alt, so it is unaffected.
+	if mods&(gpucontext.ModControl|gpucontext.ModSuper) != 0 {
+		return false
+	}
 	shift := mods&gpucontext.ModShift != 0
 	capsLock := mods&gpucontext.ModCapsLock != 0
-	keysym := keymap.KeycodeToKeysymGroup(keycode, shift, capsLock, group)
+	keysym := keymap.KeycodeToKeysymLevel(keycode, shift, capsLock, group, level3)
 	r, ok := KeysymToRune(keysym)
-	if !ok || r < 32 {
+	if !ok || !IsTextRune(r) {
 		return false
 	}
 	w.queueEvent(PlatformEvent{Type: EventTypeChar, Char: r})
@@ -2301,6 +2348,16 @@ func x11KeycodeToKey(keycode uint8) gpucontext.Key {
 		return gpucontext.KeyNumLock
 	case 119:
 		return gpucontext.KeyPause
+	case 86: // KEY_102ND: ISO <> key
+		return gpucontext.KeyIntlBackslash
+	case 124: // KEY_YEN
+		return gpucontext.KeyIntlYen
+	case 121: // KEY_KPCOMMA
+		return gpucontext.KeyNumpadComma
+	case 99: // KEY_SYSRQ: Print Screen
+		return gpucontext.KeyPrintScreen
+	case 127, 139: // KEY_COMPOSE (PC Menu key), KEY_MENU
+		return gpucontext.KeyContextMenu
 	}
 
 	return gpucontext.KeyUnknown
@@ -2516,23 +2573,49 @@ func (p *Platform) Minimize() {
 	}
 }
 
+// Maximize toggles the maximized state through _NET_WM_STATE, as the
+// window manager's maximize button does.
 func (p *Platform) Maximize() {
-	// TODO: Implement using _NET_WM_STATE_MAXIMIZED_VERT/_HORZ
+	w := p.primary
+	if w == nil || p.conn == nil || p.atoms == nil || p.atoms.NetWMState == AtomNone {
+		return
+	}
+	if p.IsMaximized() {
+		_ = p.conn.Unmaximize(w.window, p.atoms)
+	} else {
+		_ = p.conn.SendClientMessage(w.window, p.conn.RootWindow(), p.atoms.NetWMState,
+			1, // _NET_WM_STATE_ADD
+			uint32(p.atoms.NetWMStateMaximizedVert),
+			uint32(p.atoms.NetWMStateMaximizedHorz),
+			1, // source indication: application
+			0)
+	}
+	_ = p.conn.Flush()
 }
 
+// IsMaximized reports whether the window manager has the window maximized.
 func (p *Platform) IsMaximized() bool {
-	// TODO: Query _NET_WM_STATE
-	return false
+	w := p.primary
+	if w == nil {
+		return false
+	}
+	w.eventMu.Lock()
+	defer w.eventMu.Unlock()
+	return w.maximized
 }
 
 // SetFullscreen enters or exits fullscreen mode via _NET_WM_STATE_FULLSCREEN.
+// The state is assumed at once and corrected by the window manager's
+// _NET_WM_STATE change.
 func (p *Platform) SetFullscreen(fullscreen bool) {
 	w := p.primary
 	if w == nil || p.conn == nil {
 		return
 	}
 	_ = p.conn.SetFullscreen(w.window, fullscreen, p.atoms)
+	w.eventMu.Lock()
 	w.fullscreen = fullscreen
+	w.eventMu.Unlock()
 }
 
 // IsFullscreen returns true if the window is in fullscreen mode.
@@ -2541,14 +2624,20 @@ func (p *Platform) IsFullscreen() bool {
 	if w == nil {
 		return false
 	}
+	w.eventMu.Lock()
+	defer w.eventMu.Unlock()
 	return w.fullscreen
 }
 
+// CloseWindow requests that the window close. Like a WM_DELETE_WINDOW from
+// the window manager, it queues a close event, so the application's close
+// handler runs and can veto it.
 func (p *Platform) CloseWindow() {
 	w := p.primary
 	w.eventMu.Lock()
 	w.shouldClose = true
 	w.eventMu.Unlock()
+	w.queueEvent(PlatformEvent{Type: EventTypeClose})
 }
 
 // SetCursor changes the mouse cursor shape using the standard X11 cursor font.
@@ -2607,15 +2696,12 @@ func (p *Platform) SetCursor(cursorID int) {
 // setBlankCursor creates and sets a 1x1 transparent cursor to hide the pointer.
 // Must be called with p.mu held.
 func (p *Platform) setBlankCursor(w *x11Window) {
-	if cached, ok := p.cursorCache[11]; ok {
-		_ = p.conn.ChangeWindowCursor(w.window, cached)
-		return
+	if p.blankCursorID == 0 {
+		p.createBlankCursor(w)
 	}
-
-	// Revert to parent cursor (0 = None in X11 means inherit from parent).
-	// For true cursor hiding we would need CreateCursor with empty pixmaps,
-	// which requires CreatePixmap + CreateGC. For now, revert to default.
-	_ = p.conn.ChangeWindowCursor(w.window, 0)
+	// Without the blank cursor, 0 (None) at least drops the shape set
+	// before and inherits the parent's.
+	_ = p.conn.ChangeWindowCursor(w.window, p.blankCursorID)
 }
 
 // FreeCursors releases all cached cursor resources and closes the cursor font.
@@ -2720,8 +2806,8 @@ func (p *Platform) SetCursorMode(mode int) {
 
 		// Restore cursor position if coming from locked mode
 		if oldMode == 1 {
-			_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0,
-				int16(w.savedMouseX), int16(w.savedMouseY))
+			sx, sy := p.logicalToPhysical(w.savedMouseX, w.savedMouseY)
+			_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0, int16(sx), int16(sy))
 		}
 
 	default: // Normal (0)
@@ -2736,8 +2822,8 @@ func (p *Platform) SetCursorMode(mode int) {
 
 		// Restore mouse position if coming from locked mode
 		if oldMode == 1 {
-			_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0,
-				int16(w.savedMouseX), int16(w.savedMouseY))
+			sx, sy := p.logicalToPhysical(w.savedMouseX, w.savedMouseY)
+			_ = p.conn.WarpPointer(0, w.window, 0, 0, 0, 0, int16(sx), int16(sy))
 		}
 	}
 }
@@ -2748,6 +2834,13 @@ func (p *Platform) GetCursorMode() int {
 	w.eventMu.Lock()
 	defer w.eventMu.Unlock()
 	return w.cursorMode
+}
+
+// focusModeIsChange reports whether a FocusIn/FocusOut mode is a focus
+// change: NotifyNormal (0) or NotifyWhileGrabbed (3), not NotifyGrab (1) or
+// NotifyUngrab (2).
+func focusModeIsChange(mode uint8) bool {
+	return mode == 0 || mode == 3
 }
 
 // handleFocusIn re-applies cursor grab when window regains focus.
@@ -2867,6 +2960,21 @@ func (p *Platform) createBlankCursor(w *x11Window) {
 	// Create 1x1 pixmap (depth 1 for cursor source/mask)
 	pixmap, err := p.conn.CreatePixmap(1, w.window, 1, 1)
 	if err != nil {
+		return
+	}
+
+	// A new pixmap's contents are undefined: clear its one pixel, since a
+	// set mask bit would show it.
+	gc, err := p.conn.CreateGC(pixmap)
+	if err != nil {
+		_ = p.conn.FreePixmap(pixmap)
+		return
+	}
+	// A depth-1 ZPixmap row is padded to the 32-bit scanline pad.
+	err = p.conn.PutImage(pixmap, gc, 1, 1, 0, 0, 1, ImageFormatZPixmap, make([]byte, 4))
+	_ = p.conn.FreeGC(gc)
+	if err != nil {
+		_ = p.conn.FreePixmap(pixmap)
 		return
 	}
 
