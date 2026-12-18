@@ -358,3 +358,31 @@ func TestHeadlessRendererRejectsGLES(t *testing.T) {
 		t.Fatalf("GLES headless = renderer %v, error %v, instance created %v; want an early error", r, err, called)
 	}
 }
+
+// TestFeatureNames checks that a failed device request names the features,
+// not their mask: an app reads from it which request to drop.
+func TestFeatureNames(t *testing.T) {
+	for _, c := range []struct {
+		set  gputypes.Features
+		want string
+	}{
+		{0, "none"},
+		{gputypes.Features(gputypes.FeatureIndirectFirstInstance), "IndirectFirstInstance"},
+		{gputypes.Features(gputypes.FeatureIndirectFirstInstance | gputypes.FeatureShaderF16), "IndirectFirstInstance, ShaderF16"},
+		{gputypes.Features(gputypes.FeatureDepthClipControl) | 1<<63, "DepthClipControl, 0x8000000000000000"},
+	} {
+		if got := featureNames(c.set); got != c.want {
+			t.Errorf("featureNames(%#x) = %q, want %q", uint64(c.set), got, c.want)
+		}
+	}
+}
+
+func TestRequiredAndOptionalDeviceFeatures(t *testing.T) {
+	const required = gputypes.Features(gputypes.FeatureTimestampQuery)
+	const optional = gputypes.Features(gputypes.FeatureTextureCompressionBC)
+	const missing = gputypes.Features(gputypes.FeatureMultiDrawIndirect)
+	r := &Renderer{requiredFeatures: required, optionalFeatures: optional | missing}
+	if desc := r.deviceDescriptor(optional); desc == nil || desc.RequiredFeatures != required|optional {
+		t.Fatalf("device request = %+v, want all required and only supported optional features", desc)
+	}
+}
